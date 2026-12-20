@@ -15,9 +15,27 @@ import (
 	"fastgate/decision-service/internal/httputil"
 	"fastgate/decision-service/internal/intel"
 	"fastgate/decision-service/internal/metrics"
+	"fastgate/decision-service/internal/policy"
 	"fastgate/decision-service/internal/rate"
 	"fastgate/decision-service/internal/token"
 )
+
+// ShadowResult captures a non-authoritative comparison between the compiled
+// sparse decision tree (internal/policy) and the legacy additive score.
+type ShadowResult struct {
+	Features       policy.RequestFeatures
+	TreeDecision   policy.Decision
+	LegacyDecision policy.Decision
+	LegacyScore    int
+	Match          bool
+}
+
+type scoreSignals struct {
+	intelConfidence int
+	pathBaseRisk    int
+	ipRPS           float64
+	tokRPS          float64
+}
 
 // Pool for hash.Hash64 to reduce allocations in WebSocket path
 var hashPool = sync.Pool{
@@ -33,6 +51,10 @@ type Handler struct {
 	WSConcTok   *rate.Concurrency
 	IntelStore  *intel.Store
 	TAXIIServer *intel.TAXIIServer
+	// ShadowObserver, when non-nil, receives shadow-mode comparisons between
+	// internal/policy.Evaluate and the legacy additive threshold rule without
+	// altering authz decisions or double-counting rate limiters.
+	ShadowObserver func(ShadowResult)
 }
 
 func NewHandler(cfg *config.Config, kr *token.Keyring) *Handler {
@@ -134,11 +156,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Otherwise, compute risk & decide (covers non-token flows and invalid/near-expiry tokens).
 	// Compute score with pre-parsed headers
-	score, reasons := h.computeScore(method, uri, clientIP, wsUpgrade, rawTok != "" && !tokValid, ua, hasLang)
+	hadInvalidToken := rawTok != "" && !tokValid
+	score, reasons, signals := h.computeScoreWithSignals(method, uri, clientIP, wsUpgrade, hadInvalidToken, ua, hasLang)
 
 	if h.Cfg.Modes.UnderAttack {
 		score += 15
 		reasons = append(reasons, "under_attack")
+	}
+
+	if h.ShadowObserver != nil {
+		features := policy.ExtractFeatures(
+			method,
+			signals.pathBaseRisk,
+			signals.intelConfidence,
+			wsUpgrade,
+			hadInvalidToken,
+			ua,
+			hasLang,
+			signals.ipRPS,
+			h.Cfg.Policy.IPRPSThreshold,
+			signals.tokRPS,
+			h.Cfg.Policy.TokenRPSThreshold,
+			h.Cfg.Modes.UnderAttack,
+		)
+		treeDecision := policy.Evaluate(features)
+		match, legacyDecision := policy.CompareWithLegacy(treeDecision, score, h.Cfg.Policy.ChallengeThreshold, h.Cfg.Policy.BlockThreshold)
+		h.ShadowObserver(ShadowResult{
+			Features:       features,
+			TreeDecision:   treeDecision,
+			LegacyDecision: legacyDecision,
+			LegacyScore:    score,
+			Match:          match,
+		})
 	}
 
 	// Decision tree (block/challenge/allow)
@@ -241,12 +290,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- Scoring (unchanged except for reason details) ----
 
 func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, hadInvalidToken bool, ua string, hasLang bool) (int, []string) {
+	score, reasons, _ := h.computeScoreWithSignals(method, uri, clientIP, wsUpgrade, hadInvalidToken, ua, hasLang)
+	return score, reasons
+}
+
+func (h *Handler) computeScoreWithSignals(method, uri, clientIP string, wsUpgrade bool, hadInvalidToken bool, ua string, hasLang bool) (int, []string, scoreSignals) {
 	score := 0
 	reasons := make([]string, 0, 8)
+	var signals scoreSignals
 
 	// Check threat intelligence
 	if h.IntelStore != nil && clientIP != "" {
 		if ind, found := h.IntelStore.Check(intel.IndicatorIPv4, clientIP); found {
+			signals.intelConfidence = ind.Confidence
 			// Boost score based on confidence
 			boost := ind.Confidence / 2 // 0-50 points
 			score += boost
@@ -259,6 +315,7 @@ func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, had
 	// Path base risk (first match)
 	for _, pr := range h.Cfg.Policy.Paths {
 		if pr.Base > 0 && pr.Re.MatchString(uri) {
+			signals.pathBaseRisk = pr.Base
 			score += pr.Base
 			reasons = append(reasons, "path_base")
 			break
@@ -296,6 +353,7 @@ func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, had
 	// IP RPS
 	if clientIP != "" && h.Cfg.Policy.IPRPSThreshold > 0 {
 		rps := h.IPRPS.Add("ip:" + clientIP)
+		signals.ipRPS = rps
 		if rps > float64(h.Cfg.Policy.IPRPSThreshold) {
 			over := int(2 * (rps - float64(h.Cfg.Policy.IPRPSThreshold)))
 			if over > 30 {
@@ -310,6 +368,7 @@ func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, had
 	// Token RPS bucket for invalids (coarse)
 	if hadInvalidToken && h.Cfg.Policy.TokenRPSThreshold > 0 {
 		rps := h.TokenRPS.Add("tok:invalid")
+		signals.tokRPS = rps
 		if rps > float64(h.Cfg.Policy.TokenRPSThreshold) {
 			over := int(2 * (rps - float64(h.Cfg.Policy.TokenRPSThreshold)))
 			if over > 30 {
@@ -322,7 +381,7 @@ func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, had
 		}
 	}
 
-	return score, reasons
+	return score, reasons, signals
 }
 
 func looksHeadless(ua string) bool {

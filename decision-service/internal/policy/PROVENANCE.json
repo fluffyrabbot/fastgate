@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "source_repo": "colablab",
+  "recipe": "04-sparse-decision-tree",
+  "run_id": "colablab_sparse-decis_20261220_094111_f0c750",
+  "job_name": "sparse-decision-tree",
+  "input_bundle_sha256": "9cf7176d05504f8ae933a77b85564fefcd8d89ed7e14879de033d29a10dbebf0",
+  "requested_accelerator": "L4",
+  "hardware": {
+    "accelerator_kind": "GPU",
+    "device_name": "Tesla T4",
+    "device_count": 1,
+    "cpu_count": 2,
+    "vram_total_gb": 14.56
+  },
+  "engine": "torch:Tesla T4",
+  "metrics": {
+    "actual_depth": 4,
+    "engine": "torch:Tesla T4",
+    "leaf_count": 9,
+    "pareto_points": 12,
+    "target_runtime": "go",
+    "train_accuracy": 0.8794,
+    "val_accuracy": 0.9062,
+    "val_block_recall": 0.9398,
+    "val_macro_f1": 0.8952
+  },
+  "smoke_passed": true,
+  "elapsed_seconds": 13.899,
+  "files": {
+    "decision_tree.json": {
+      "bytes": 8284,
+      "sha256": "bc9506753c47128b8d1a79bac346fdfa7eafb2e48b574257fc5aaaf5dac8c9ae"
+    },
+    "policy.go": {
+      "bytes": 2730,
+      "sha256": "73f58e023dc0bb7cc960a306d4363a8264d9bb3b12cbf9f67da4a2d8f711804e"
+    }
+  }
+}
