@@ -36,29 +36,30 @@ def run(*argv, check=True):
                           timeout=900 if argv[0] in ('build', 'pull') else 60)
 
 
-def create(name, image, *command, env=(), alias=None):
+def create(name, image, *command, env=(), alias=None, ip=None):
     containers.append(name)
     run('create', '--name', name, '--network', network,
         *(['--network-alias', alias] if alias else []),
+        *(['--ip', ip] if ip else []),
         *[item for pair in env for item in ('-e', pair)], image, *command)
 
 
 REQUEST = '''import json,sys,urllib.request,urllib.error
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*a,**k): return None
-url,body,headers=json.loads(sys.argv[1])
-req=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers=headers)
+url,body,headers,method=json.loads(sys.argv[1])
+req=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers=headers,method=method)
 try: response=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=4)
 except urllib.error.HTTPError as error: response=error
 print(json.dumps([response.status,dict(response.headers),response.read().decode()]))
 '''
 
 
-def request(host, path, body=None, headers=None):
+def request(host, path, body=None, headers=None, method=None):
     headers = {'User-Agent': 'Mozilla/5.0 package-smoke', 'Accept-Language': 'en',
                'Content-Type': 'application/json', **(headers or {})}
     return json.loads(run('exec', origin, 'python', '-c', REQUEST,
-                         json.dumps([f'http://{host}:8080{path}', body, headers])).stdout)
+                         json.dumps([f'http://{host}:8080{path}', body, headers, method])).stdout)
 
 
 def wait_ready(host):
@@ -85,10 +86,13 @@ try:
         context = Path(tmp) / 'context'
         tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
         exact = {'decision-service/go.mod', 'decision-service/go.sum',
-                 'decision-service/config.example.yaml', 'deploy/decision.Dockerfile',
+                 'decision-service/config.example.yaml',
+                 'decision-service/internal/policy/decision_tree.json',
+                 'decision-service/internal/policy/PROVENANCE.json',
+                 'deploy/decision.Dockerfile',
                  'deploy/nginx.Dockerfile', 'edge-gateway/nginx.conf', '.dockerignore'}
         for name in tracked:
-            if name in exact or (name.startswith('decision-service/') and name.endswith('.go')) or name in {
+            if name in exact or (name.startswith('decision-service/') and name.endswith('.go') and not name.endswith('_test.go')) or name in {
                 'challenge-page/index.html', 'challenge-page/app.js', 'challenge-page/webauthn-solver.js'}:
                 source = ROOT / name
                 assert not source.is_symlink(), name
@@ -181,31 +185,40 @@ finally:
             print('PASS: held WebSocket admission cannot be bypassed by forged or malformed IP headers.', flush=True)
 
             spoof = {'X-Forwarded-For': '203.0.113.99', 'X-Client-IP': '203.0.113.99'}
-            status, _, body = request(app, '/v1/challenge/nonce', {'return_url': '/protected'}, spoof)
-            assert status == 200
-            nonce = json.loads(body)
-            claims = json.loads(base64.urlsafe_b64decode(nonce['challenge_id'].split('.')[1] + '=='))
-            assert claims['ip'] != '203.0.113.99', 'untrusted forwarding headers affected challenge IP'
-            raw = base64.urlsafe_b64decode(nonce['nonce'] + '==')
-            solution = 0
-            while int.from_bytes(hashlib.sha256(raw + struct.pack('>I', solution)).digest(), 'big') >> (256 - nonce['difficulty_bits']):
-                solution += 1
+            def solve_challenge(host, return_url='/protected'):
+                status, _, body = request(host, '/v1/challenge/nonce', {'return_url': return_url}, spoof)
+                assert status == 200
+                nonce = json.loads(body)
+                claims = json.loads(base64.urlsafe_b64decode(nonce['challenge_id'].split('.')[1] + '=='))
+                assert claims['ip'] != '203.0.113.99', 'untrusted forwarding headers affected challenge IP'
+                raw = base64.urlsafe_b64decode(nonce['nonce'] + '==')
+                solution = 0
+                while int.from_bytes(hashlib.sha256(raw + struct.pack('>I', solution)).digest(), 'big') >> (256 - nonce['difficulty_bits']):
+                    solution += 1
+                return nonce, solution
+
+            nonce, solution = solve_challenge(app, '/protected')
             status, headers, _ = request(app, '/v1/challenge/complete', {
                 'challenge_id': nonce['challenge_id'], 'nonce': nonce['nonce'],
                 'solution': solution, 'return_url': '/protected'}, {'X-Forwarded-For': '198.51.100.2'})
             assert status == 302 and headers['Location'] == '/protected'
             cookie = headers['Set-Cookie'].split(';')[0]
+            replay_status, _, replay_body = request(app, '/v1/challenge/complete', {
+                'challenge_id': nonce['challenge_id'], 'nonce': nonce['nonce'],
+                'solution': solution, 'return_url': '/protected'}, {'X-Forwarded-For': '198.51.100.2'})
+            assert replay_status == 400 and 'challenge_replayed' in replay_body, (replay_status, replay_body)
             for supplied, expected in ((r'/\attacker.invalid/path', '/'),
                                        ('/%5Cattacker.invalid/path', '/'),
                                        ('/%2fattacker.invalid/path', '/'),
                                        ('/%zz', '/'),
                                        ('/safe/%23hash/%3Fquery?x=a%2Bb', '/safe/%23hash/%3Fquery?x=a%2Bb')):
+                case_nonce, case_solution = solve_challenge(app, supplied)
                 # NoRedirect captures Location without navigating anywhere.
                 status, redirected, _ = request(app, '/v1/challenge/complete', {
-                    'challenge_id': nonce['challenge_id'], 'nonce': nonce['nonce'],
-                    'solution': solution, 'return_url': supplied})
+                    'challenge_id': case_nonce['challenge_id'], 'nonce': case_nonce['nonce'],
+                    'solution': case_solution, 'return_url': supplied})
                 assert status == 302 and redirected['Location'] == expected
-            print('PASS: PoW completion rejects external/malformed paths and preserves safe escaping.', flush=True)
+            print('PASS: PoW completion enforces single-use replay rejection, rejects external/malformed paths, and preserves safe escaping.', flush=True)
 
             status, _, body = request(app, '/protected', headers={'Cookie': cookie, **spoof})
             assert status == 200 and json.loads(body)['synthetic_origin']
@@ -242,16 +255,28 @@ finally:
             del config['server']['trusted_proxies']
             print('PASS: explicitly trusted synthetic proxy preserves forwarded client IP.', flush=True)
             # The separate NGINX mode must still own and serve its challenge assets.
+            # Reserve a deterministic IP for the NGINX container so backend trusts only NGINX.
+            import ipaddress
+            net_info = json.loads(run('network', 'inspect', network).stdout)[0]
+            subnet = (net_info.get('subnets') or [{}])[0].get('subnet') or net_info['IPAM']['Config'][0]['Subnet']
+            net = ipaddress.ip_network(subnet, strict=False)
+            if net.num_addresses > 16:
+                edge_ip = str(ipaddress.ip_address(int(net.broadcast_address) - 10))
+                if edge_ip == origin_ip:
+                    edge_ip = str(ipaddress.ip_address(int(net.broadcast_address) - 11))
+            else:
+                edge_ip = next(str(h) for h in reversed(list(net.hosts())) if str(h) != origin_ip)
             config['proxy']['enabled'] = False
+            config['server']['trusted_proxies'] = [edge_ip + '/32']
             config_file.write_text(json.dumps(config))
             backend = decision('-decision', ('CHALLENGE_PAGE_DIR=/absent',), alias='decision')
             wait_ready(backend)
-            assert request(backend, '/v1/authz', headers={'X-Original-URI': '/protected'})[0] == 401
+            assert request(backend, '/v1/authz', headers={'X-Original-URI': '/protected'})[0] in (401, 403)
             assert request(backend, '/metrics')[0] == 404
             nginx_image = 'localhost/' + prefix + '-nginx'
             build(context, 'deploy/nginx.Dockerfile', nginx_image)
             edge = prefix + '-nginx'
-            create(edge, nginx_image)
+            create(edge, nginx_image, ip=edge_ip)
             run('start', edge)
             # NGINX has no /healthz endpoint; use an allowed origin route for readiness.
             for _ in range(40):
@@ -264,6 +289,10 @@ finally:
             else:
                 logs = run('logs', edge)
                 raise AssertionError(logs.stdout + logs.stderr)
+            assert request(edge, '/v1/authz', headers={'X-Client-IP': '1.2.3.4'})[0] in (403, 404)
+            assert request(edge, '/assets-admin')[0] == 302
+            assert request(edge, '/_next/image')[0] == 302
+            assert request(edge, '/static/x', method='POST')[0] == 302
             assert request(edge, '/protected')[0] == 302
             page_path = '/__uam?u=/protected'
             response = request(edge, page_path)

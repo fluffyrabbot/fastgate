@@ -39,11 +39,12 @@ var (
 			Help: "Challenges solved",
 		},
 	)
-	ChallengeStoreSize = prometheus.NewGauge(
+	RateLimiterEntries = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "fastgate_challenge_store_size",
-			Help: "Current number of challenges in store",
+			Name: "fastgate_rate_limiter_entries",
+			Help: "Current number of tracked entries in rate limiters",
 		},
+		[]string{"limiter"},
 	)
 	WSUpgrades = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -164,7 +165,7 @@ func MustRegister() {
 		ClearanceIssued,
 		ChallengeStarted,
 		ChallengeSolved,
-		ChallengeStoreSize,
+		RateLimiterEntries,
 		WSUpgrades,
 		BuildInfo,
 		RateLimitHits,

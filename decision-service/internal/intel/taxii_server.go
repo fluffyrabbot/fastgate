@@ -1,37 +1,104 @@
 package intel
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
-// TAXIIServer implements a TAXII 2.1 server for publishing indicators
+const (
+	defaultMaxTAXIIIndicators = 1000
+	maxObjectsPerResponse     = 10000
+)
+
+// TAXIIServer implements a TAXII 2.1 server for publishing indicators.
 type TAXIIServer struct {
-	mu          sync.RWMutex
-	bundles     []*bundleEntry
-	collections map[string]*Collection
-	maxBundles  int
+	mu            sync.RWMutex
+	indicators    []indicatorEntry
+	collections   map[string]*Collection
+	maxIndicators int
+	authUser      string
+	authPass      string
+	authToken     string
 }
 
-type bundleEntry struct {
-	bundle  *SimpleSTIXBundle
-	created time.Time
+type indicatorEntry struct {
+	indicator SimpleSTIXIndicator
+	created   time.Time
 }
 
-// NewTAXIIServer creates a new TAXII server
+// NewTAXIIServer creates a new TAXII server.
 func NewTAXIIServer() *TAXIIServer {
 	return &TAXIIServer{
-		bundles:     make([]*bundleEntry, 0, 1000),
-		collections: make(map[string]*Collection),
-		maxBundles:  1000,
+		indicators:    make([]indicatorEntry, 0, defaultMaxTAXIIIndicators),
+		collections:   make(map[string]*Collection),
+		maxIndicators: defaultMaxTAXIIIndicators,
 	}
 }
 
-// RegisterCollection registers a new TAXII collection
+// SetAuth configures peer authentication credentials for TAXII endpoints.
+// If neither username+password nor bearerToken is configured, endpoints fail closed with 403.
+func (s *TAXIIServer) SetAuth(username, password, bearerToken string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authUser = username
+	s.authPass = password
+	s.authToken = bearerToken
+}
+
+func (s *TAXIIServer) authenticate(r *http.Request) (int, bool) {
+	s.mu.RLock()
+	user := s.authUser
+	pass := s.authPass
+	token := s.authToken
+	s.mu.RUnlock()
+
+	hasBasic := user != "" && pass != ""
+	hasBearer := token != ""
+	if !hasBasic && !hasBearer {
+		return http.StatusForbidden, false
+	}
+
+	if hasBasic {
+		if u, p, ok := r.BasicAuth(); ok {
+			uMatch := subtle.ConstantTimeCompare([]byte(u), []byte(user)) == 1
+			pMatch := subtle.ConstantTimeCompare([]byte(p), []byte(pass)) == 1
+			if uMatch && pMatch {
+				return http.StatusOK, true
+			}
+		}
+	}
+
+	if hasBearer {
+		authHeader := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if len(authHeader) > len(prefix) && strings.EqualFold(authHeader[:len(prefix)], prefix) {
+			provided := authHeader[len(prefix):]
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1 {
+				return http.StatusOK, true
+			}
+		}
+	}
+
+	return http.StatusUnauthorized, false
+}
+
+func writeAuthError(w http.ResponseWriter, status int) {
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Basic realm="fastgate-taxii"`)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	http.Error(w, "TAXII authentication not configured", http.StatusForbidden)
+}
+
+// RegisterCollection registers a new TAXII collection.
 func (s *TAXIIServer) RegisterCollection(id, title, description string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -45,52 +112,50 @@ func (s *TAXIIServer) RegisterCollection(id, title, description string) {
 	}
 }
 
-// PublishIndicator publishes an indicator to the TAXII server
+// PublishIndicator publishes an indicator to the TAXII server.
 func (s *TAXIIServer) PublishIndicator(ind *Indicator) error {
+	if ind == nil {
+		return nil
+	}
+
+	entry := indicatorEntry{
+		indicator: toSimpleSTIXIndicator(ind),
+		created:   time.Now().UTC(),
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Convert to STIX indicator
-	stixInd := toSimpleSTIXIndicator(ind)
+	s.indicators = append(s.indicators, entry)
 
-	// Create bundle
-	bundle := &SimpleSTIXBundle{
-		Type: "bundle",
-		ID:   fmt.Sprintf("bundle--%d", time.Now().UnixNano()),
-		Objects: []SimpleSTIXIndicator{
-			stixInd,
-		},
-	}
-
-	entry := &bundleEntry{
-		bundle:  bundle,
-		created: time.Now(),
-	}
-
-	s.bundles = append(s.bundles, entry)
-
-	// Limit bundle history (keep last maxBundles)
-	if len(s.bundles) > s.maxBundles {
-		s.bundles = s.bundles[len(s.bundles)-s.maxBundles:]
+	// Limit indicator history and shift in place so the backing array stays bounded.
+	if len(s.indicators) > s.maxIndicators {
+		drop := len(s.indicators) - s.maxIndicators
+		copy(s.indicators, s.indicators[drop:])
+		clear(s.indicators[s.maxIndicators:])
+		s.indicators = s.indicators[:s.maxIndicators]
 	}
 
 	return nil
 }
 
-// HandleCollections handles GET /taxii2/collections/
+// HandleCollections handles GET /taxii2/collections/.
 func (s *TAXIIServer) HandleCollections(w http.ResponseWriter, r *http.Request) {
+	if status, ok := s.authenticate(r); !ok {
+		writeAuthError(w, status)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	collections := make([]Collection, 0, len(s.collections))
 	for _, c := range s.collections {
 		collections = append(collections, *c)
 	}
+	s.mu.RUnlock()
 
 	resp := struct {
 		Collections []Collection `json:"collections"`
@@ -104,52 +169,62 @@ func (s *TAXIIServer) HandleCollections(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// HandleObjects handles GET /taxii2/collections/{id}/objects/
+// HandleObjects handles GET /taxii2/collections/{id}/objects/.
 func (s *TAXIIServer) HandleObjects(w http.ResponseWriter, r *http.Request) {
+	if status, ok := s.authenticate(r); !ok {
+		writeAuthError(w, status)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	addedAfterStr := r.URL.Query().Get("added_after")
+	var hasAddedAfter bool
+	var addedAfter time.Time
+	if addedAfterStr := r.URL.Query().Get("added_after"); addedAfterStr != "" {
+		t, err := time.Parse(time.RFC3339Nano, addedAfterStr)
+		if err != nil {
+			http.Error(w, "Invalid added_after parameter", http.StatusBadRequest)
+			return
+		}
+		hasAddedAfter = true
+		addedAfter = t
+	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var filteredBundles []*bundleEntry
-
-	if addedAfterStr != "" {
-		t, err := time.Parse(time.RFC3339, addedAfterStr)
-		if err == nil {
-			for _, entry := range s.bundles {
-				if entry.created.After(t) {
-					filteredBundles = append(filteredBundles, entry)
-				}
+	matchCount := 0
+	for i := range s.indicators {
+		if !hasAddedAfter || s.indicators[i].created.After(addedAfter) {
+			matchCount++
+			if matchCount >= maxObjectsPerResponse {
+				break
 			}
-		} else {
-			filteredBundles = s.bundles
-		}
-	} else {
-		filteredBundles = s.bundles
-	}
-
-	// Merge all bundles into one response with limit to prevent memory exhaustion
-	const maxObjectsPerResponse = 10000
-	mergedObjects := make([]SimpleSTIXIndicator, 0, maxObjectsPerResponse)
-	for _, entry := range filteredBundles {
-		for _, obj := range entry.bundle.Objects {
-			if len(mergedObjects) >= maxObjectsPerResponse {
-				goto done
-			}
-			mergedObjects = append(mergedObjects, obj)
 		}
 	}
-done:
+
+	objects := make([]SimpleSTIXIndicator, 0, matchCount)
+	for i := range s.indicators {
+		if len(objects) >= maxObjectsPerResponse {
+			break
+		}
+		if hasAddedAfter && !s.indicators[i].created.After(addedAfter) {
+			continue
+		}
+		obj := s.indicators[i].indicator
+		obj.Labels = slices.Clone(obj.Labels)
+		if obj.Confidence != nil {
+			c := *obj.Confidence
+			obj.Confidence = &c
+		}
+		objects = append(objects, obj)
+	}
+	s.mu.RUnlock()
 
 	responseBundle := &SimpleSTIXBundle{
 		Type:    "bundle",
 		ID:      fmt.Sprintf("bundle--%d", time.Now().UnixNano()),
-		Objects: mergedObjects,
+		Objects: objects,
 	}
 
 	w.Header().Set("Content-Type", "application/taxii+json;version=2.1")
