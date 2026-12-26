@@ -17,7 +17,6 @@ resources:
   - deployment.yaml
   - service.yaml
   - configmap.yaml
-  - secret.yaml
   - serviceaccount.yaml
   - hpa.yaml
   - servicemonitor.yaml

@@ -23,10 +23,9 @@ spec:
         app: fastgate
         component: gateway
         version: v1
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
-        prometheus.io/path: "/metrics"
+      # Public listener (:8080) returns 404 on /metrics and /admin/stats.
+      # Scrape loopback operator listener (127.0.0.1:9091) via an in-pod
+      # collector/sidecar or isolated operator port instead of pod annotations.
     spec:
       # Security: Run as non-root user with strict security controls
       securityContext:
@@ -36,14 +35,13 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-        # Prevent privilege escalation
-        allowPrivilegeEscalation: false
 
       # High-priority pods for critical gateway workload
       priorityClassName: system-cluster-critical
 
-      # Service account for RBAC
+      # Service account (no Kubernetes API access required)
       serviceAccountName: fastgate
+      automountServiceAccountToken: false
 
       # Topology spread for high availability
       topologySpreadConstraints:
@@ -60,36 +58,12 @@ spec:
             matchLabels:
               app: fastgate
 
-      # Init container to validate configuration
-      initContainers:
-        - name: config-validator
-          image: fastgate:latest
-          command:
-            - /bin/sh
-            - -c
-            - |
-              set -e
-              echo "Validating FastGate configuration..."
-              /app/fastgate --config /etc/fastgate/config.yaml --validate || exit 1
-              echo "Configuration valid"
-          volumeMounts:
-            - name: config
-              mountPath: /etc/fastgate
-              readOnly: true
-            - name: secrets
-              mountPath: /etc/fastgate/secrets
-              readOnly: true
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-
       containers:
         - name: fastgate
           image: fastgate:latest
           imagePullPolicy: IfNotPresent
+          args:
+            - -operator-listen=127.0.0.1:9091
 
           # Container security context - maximum hardening
           securityContext:
@@ -121,34 +95,17 @@ spec:
                 secretKeyRef:
                   name: fastgate-secrets
                   key: cluster-secret
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
 
           # Volume mounts
           volumeMounts:
             - name: config
               mountPath: /etc/fastgate
               readOnly: true
-            - name: secrets
-              mountPath: /etc/fastgate/secrets
-              readOnly: true
             - name: tls
               mountPath: /etc/fastgate/tls
               readOnly: true
             - name: tmp
               mountPath: /tmp
-            - name: cache
-              mountPath: /var/cache/fastgate
 
           # Resource limits and requests
           resources:
@@ -164,20 +121,19 @@ spec:
             httpGet:
               path: /healthz
               port: http
-              scheme: HTTP
+              scheme: HTTPS
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
             successThreshold: 1
             failureThreshold: 3
 
-          # Readiness probe - checks if ready to serve traffic
-          # Returns 503 if all circuit breakers are open (no healthy backends)
+          # Readiness probe - checks if pod is ready to accept traffic
           readinessProbe:
             httpGet:
               path: /readyz
               port: http
-              scheme: HTTP
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
@@ -189,7 +145,7 @@ spec:
             httpGet:
               path: /healthz
               port: http
-              scheme: HTTP
+              scheme: HTTPS
             initialDelaySeconds: 0
             periodSeconds: 5
             timeoutSeconds: 3
@@ -210,10 +166,6 @@ spec:
           configMap:
             name: fastgate-config
             defaultMode: 0644
-        - name: secrets
-          secret:
-            secretName: fastgate-secrets
-            defaultMode: 0400
         - name: tls
           secret:
             secretName: fastgate-tls
@@ -221,9 +173,6 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 100Mi
-        - name: cache
-          emptyDir:
-            sizeLimit: 500Mi
 
       # DNS configuration
       dnsPolicy: ClusterFirst

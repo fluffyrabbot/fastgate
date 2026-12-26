@@ -3,7 +3,7 @@ kind: Kustomization
 
 namespace: development
 
-bases:
+resources:
   - ../../base
 
 # Development-specific labels
@@ -58,22 +58,29 @@ patches:
       kind: HorizontalPodAutoscaler
       name: fastgate
 
-  # Allow test keys in development
+  # Allow test keys in development and match tls_enabled: false on probes
   - patch: |-
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
           name: FASTGATE_ALLOW_TEST_KEYS
           value: "true"
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe/httpGet/scheme
+        value: HTTP
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe/httpGet/scheme
+        value: HTTP
+      - op: replace
+        path: /spec/template/spec/containers/0/startupProbe/httpGet/scheme
+        value: HTTP
     target:
       kind: Deployment
       name: fastgate
 
-# Development config overrides
+# Development complete config.yaml replacement
 configMapGenerator:
   - name: fastgate-config
-    behavior: merge
-    literals:
-      - logging.level=debug
-      - modes.enforce=false  # Observe mode for development
-      - challenge.difficulty_bits=12  # Lower for faster testing
+    behavior: replace
+    files:
+      - config.yaml

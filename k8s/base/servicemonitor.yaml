@@ -1,5 +1,9 @@
 # Prometheus ServiceMonitor for metrics collection
-# Requires prometheus-operator to be installed
+# Requires prometheus-operator to be installed.
+# Public listener (:8080) intentionally returns 404 on /metrics.
+# FastGate runs with -operator-listen=127.0.0.1:9091; attach an in-pod collector
+# or metrics sidecar (or expose an isolated operator-metrics service port on 9091)
+# to scrape operator metrics without exposing them on the public listener.
 
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -16,7 +20,7 @@ spec:
       component: gateway
 
   endpoints:
-    - port: http
+    - port: operator-metrics
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s

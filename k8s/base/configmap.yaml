@@ -19,11 +19,10 @@ data:
       tls_cert_file: "/etc/fastgate/tls/tls.crt"
       tls_key_file: "/etc/fastgate/tls/tls.key"
 
-      # SECURITY: Trusted proxy CIDRs (AWS VPC example)
-      # Update these for your infrastructure
-      trusted_proxies:
-        - "10.0.0.0/8"      # AWS VPC private range
-        - "172.16.0.0/12"   # Private network
+      # SECURITY: Pin exact ingress controller or load balancer CIDRs here.
+      # Empty means trust only the immediate socket peer (recommended default).
+      # Do NOT add broad VPC ranges like 10.0.0.0/8 or 172.16.0.0/12.
+      trusted_proxies: []
 
     cookie:
       name: "Clearance"
@@ -60,12 +59,10 @@ data:
         success_threshold: 2         # Close after 2 consecutive successes
         timeout_sec: 30              # Try recovery after 30 seconds
         minimum_request_threshold: 3 # Min requests before tripping
-        sliding_window_sec: 10       # Failure tracking window
 
     challenge:
       difficulty_bits: 16  # Production setting
       ttl_sec: 60
-      max_retries: 3
       nonce_rps_limit: 5.0
       retry_after_sec: 2
 
@@ -104,7 +101,6 @@ data:
 
     cluster:
       enabled: true
-      bind_addr: "0.0.0.0:7946"
       secret_key: ""  # Injected from secret
 
     threat_intel:

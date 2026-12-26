@@ -17,34 +17,41 @@ spec:
 
   # Ingress rules
   ingress:
-    # Allow traffic from load balancer
+    # Allow traffic from the ingress controller only (AND semantics: single peer entry).
+    # Adjust namespace/pod labels to match your ingress controller deployment.
     - from:
-        - namespaceSelector: {}
-        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
       ports:
         - protocol: TCP
           port: 8080
 
-    # Allow Prometheus scraping
+    # Allow Prometheus scraping only from monitoring namespace + prometheus pods
+    # when an isolated operator metrics collector/port (9091) is configured.
+    # Public listener :8080 intentionally returns 404 on /metrics.
     - from:
         - namespaceSelector:
             matchLabels:
               name: monitoring
-        - podSelector:
+          podSelector:
             matchLabels:
               app: prometheus
       ports:
         - protocol: TCP
-          port: 8080
+          port: 9091
 
   # Egress rules
   egress:
-    # Allow DNS
+    # Allow DNS (AND semantics: single peer entry)
     - to:
         - namespaceSelector:
             matchLabels:
               name: kube-system
-        - podSelector:
+          podSelector:
             matchLabels:
               k8s-app: kube-dns
       ports:
@@ -66,14 +73,3 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-
-    # Allow cluster gossip (if cluster mode enabled)
-    - to:
-        - podSelector:
-            matchLabels:
-              app: fastgate
-      ports:
-        - protocol: TCP
-          port: 7946
-        - protocol: UDP
-          port: 7946

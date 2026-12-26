@@ -1,0 +1,99 @@
+version: v1
+
+server:
+  listen: ":8080"
+  read_timeout_ms: 5000
+  write_timeout_ms: 10000
+
+  # TLS configuration (certificates mounted from secret)
+  tls_enabled: true
+  tls_cert_file: "/etc/fastgate/tls/tls.crt"
+  tls_key_file: "/etc/fastgate/tls/tls.key"
+
+  # SECURITY: Pin exact ingress controller or load balancer CIDRs here.
+  # Empty means trust only the immediate socket peer (recommended default).
+  # Do NOT add broad VPC ranges like 10.0.0.0/8 or 172.16.0.0/12.
+  trusted_proxies: []
+
+cookie:
+  name: "Clearance"
+  same_site: "Lax"
+  max_age_sec: 3600
+  secure: true
+  http_only: true
+  domain: ""
+
+modes:
+  enforce: true
+  fail_open: false
+  under_attack: false
+
+proxy:
+  enabled: true
+  mode: "integrated"
+  origin: "http://backend:8080"
+
+  challenge_path: "/__uam"
+  timeout_ms: 30000
+  idle_timeout_ms: 90000
+  max_body_size_mb: 100
+
+  max_idle_conns: 100
+  max_idle_conns_per_host: 20
+  max_conns_per_host: 100
+
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 5
+    success_threshold: 2
+    timeout_sec: 30
+    minimum_request_threshold: 3
+
+challenge:
+  difficulty_bits: 18
+  ttl_sec: 60
+  nonce_rps_limit: 5.0
+  retry_after_sec: 2
+
+webauthn:
+  enabled: true
+  rp_id: "example.com"
+  rp_name: "Example Application"
+  rp_origins:
+    - "https://example.com"
+  ttl_sec: 60
+
+token:
+  alg: "HS256"
+  keys:
+    v1: "" # Injected from FASTGATE_TOKEN_SECRET
+  current_kid: "v1"
+  issuer: "fastgate"
+  skew_sec: 30
+
+policy:
+  challenge_threshold: 30
+  block_threshold: 100
+  ip_rps_threshold: 100
+  token_rps_threshold: 50
+
+  paths:
+    - pattern: "^/api/admin"
+      base: 20
+    - pattern: "^/login"
+      base: 15
+
+  ws_concurrency_limits:
+    per_ip: 10
+    per_token: 10
+
+cluster:
+  enabled: true
+  secret_key: "" # Injected from FASTGATE_CLUSTER_SECRET
+
+threat_intel:
+  enabled: false
+  cache_capacity: 100000
+
+logging:
+  level: "info"

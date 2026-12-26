@@ -10,8 +10,8 @@ k8s/
 │   ├── deployment.yaml        # Main FastGate deployment
 │   ├── service.yaml           # LoadBalancer and headless services
 │   ├── configmap.yaml         # Application configuration
-│   ├── secret.yaml            # Secrets template
-│   ├── serviceaccount.yaml    # RBAC configuration
+│   ├── secret.example.yaml    # Non-applied secrets template
+│   ├── serviceaccount.yaml    # Least-privilege ServiceAccount (no API token/RBAC)
 │   ├── hpa.yaml               # Horizontal Pod Autoscaler
 │   ├── servicemonitor.yaml    # Prometheus monitoring
 │   ├── networkpolicy.yaml     # Network security policies
@@ -46,7 +46,9 @@ docker build -t your-registry/fastgate:v1.0.0 .
 docker push your-registry/fastgate:v1.0.0
 ```
 
-### 2. Generate Secrets
+### 2. Generate Secrets (Out-of-Band Custody)
+
+`k8s/base/secret.example.yaml` is intentionally excluded from `kustomization.yaml` so `kubectl apply -k` never overwrites live secrets. Create `fastgate-secrets` out-of-band (or manage it with External Secrets / Sealed Secrets):
 
 ```bash
 # Generate production secrets
@@ -66,7 +68,7 @@ kubectl create secret tls fastgate-tls \
 
 ### 3. Update Configuration
 
-Edit `base/configmap.yaml`:
+Edit `base/configmap.yaml` and `overlays/production/config.yaml` (the production overlay replaces `fastgate-config` with a complete `config.yaml`):
 ```yaml
 # Update these values for your environment:
 webauthn:
@@ -78,8 +80,9 @@ proxy:
   origin: "http://your-backend-service:8080"
 
 server:
-  trusted_proxies:
-    - "10.0.0.0/8"  # Your VPC CIDR
+  # Empty trusts only the immediate socket peer. Pin exact ingress/LB CIDRs only;
+  # never use broad ranges like 10.0.0.0/8 or 172.16.0.0/12.
+  trusted_proxies: []
 ```
 
 ### 4. Update Kustomization
@@ -125,14 +128,17 @@ kubectl get endpoints -n production fastgate
 
 ```bash
 POD=$(kubectl get pod -n production -l app=fastgate -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n production $POD -- wget -qO- http://localhost:8080/healthz
+kubectl exec -n production $POD -- wget --no-check-certificate -qO- https://127.0.0.1:8080/healthz
 ```
 
 ### Check Metrics
 
+The public listener (`:8080`) intentionally returns `404` on `/metrics` and `/admin/stats`.
+The Deployment enables `-operator-listen=127.0.0.1:9091` for loopback-only operator access:
+
 ```bash
-kubectl port-forward -n production svc/fastgate 8080:80
-curl http://localhost:8080/metrics
+POD=$(kubectl get pod -n production -l app=fastgate -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n production $POD -- wget -qO- http://127.0.0.1:9091/metrics
 ```
 
 ## Scaling
@@ -160,7 +166,7 @@ kubectl describe hpa -n production fastgate
 
 ### Prometheus Metrics
 
-FastGate exposes metrics at `/metrics`:
+FastGate exposes metrics only on the loopback operator listener (`-operator-listen=127.0.0.1:9091`, path `/metrics`); public `:8080/metrics` returns `404`. Attach an in-pod collector/sidecar (or expose an isolated `operator-metrics` port on `9091`) to feed the `ServiceMonitor`:
 - `fastgate_authz_decision_total` - Authorization decisions
 - `fastgate_challenge_started_total` - Challenges issued
 - `fastgate_challenge_solved_total` - Challenges solved
@@ -266,13 +272,15 @@ kubectl label namespace production \
   pod-security.kubernetes.io/warn=restricted
 ```
 
-### Network Policies
+### Network Policies & Session Affinity
 
-The included `networkpolicy.yaml` restricts:
-- Ingress: Only from load balancer and Prometheus
-- Egress: Only to backend, DNS, and other FastGate pods
+The included `networkpolicy.yaml` uses combined `namespaceSelector` + `podSelector` (AND semantics) to restrict:
+- Ingress: Only from the configured ingress controller on `:8080` and Prometheus pods in `monitoring` on isolated operator port `:9091`
+- Egress: Only to `kube-dns`, the backend service, and HTTPS `:443` (threat intel)
 
-Customize for your environment.
+`service.yaml` configures `sessionAffinity: ClientIP` (`timeoutSeconds: 300`) and `ingress.yaml` configures sticky cookie affinity so pod-local WebAuthn ceremonies stay on the same replica until a shared session store is configured.
+
+Customize labels and CIDRs for your environment.
 
 ### Resource Quotas
 
@@ -326,7 +334,7 @@ Before going to production, ensure:
 
 - [ ] Secrets generated with `openssl rand -base64 32`
 - [ ] TLS certificates configured
-- [ ] `trusted_proxies` set to load balancer CIDRs
+- [ ] `trusted_proxies` left empty or pinned to exact load balancer/ingress CIDRs (never `/8` or `/12`)
 - [ ] `webauthn.rp_id` matches your domain
 - [ ] `webauthn.rp_origins` uses HTTPS
 - [ ] Backend service is accessible

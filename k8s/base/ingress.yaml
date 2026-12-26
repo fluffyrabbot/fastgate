@@ -13,7 +13,15 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-body-size: "100m"
     nginx.ingress.kubernetes.io/proxy-connect-timeout: "30"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "30"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+
+    # Sticky cookie affinity keeps WebAuthn pod-local ceremonies on one replica
+    # until a shared session store is configured.
+    nginx.ingress.kubernetes.io/affinity: "cookie"
+    nginx.ingress.kubernetes.io/affinity-mode: "persistent"
+    nginx.ingress.kubernetes.io/session-cookie-name: "fastgate_affinity"
+    nginx.ingress.kubernetes.io/session-cookie-samesite: "Lax"
+    nginx.ingress.kubernetes.io/session-cookie-secure: "true"
+    nginx.ingress.kubernetes.io/session-cookie-max-age: "300"
 
     # Rate limiting (optional, FastGate handles this internally)
     # nginx.ingress.kubernetes.io/limit-rps: "1000"
@@ -54,7 +62,7 @@ spec:
               service:
                 name: fastgate
                 port:
-                  number: 80
+                  number: 443
 
     - host: www.example.com
       http:
@@ -65,4 +73,4 @@ spec:
               service:
                 name: fastgate
                 port:
-                  number: 80
+                  number: 443

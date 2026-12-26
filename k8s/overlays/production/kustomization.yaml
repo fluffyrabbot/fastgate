@@ -3,7 +3,7 @@ kind: Kustomization
 
 namespace: production
 
-bases:
+resources:
   - ../../base
 
 # Production-specific labels
@@ -67,15 +67,12 @@ patches:
       kind: PodDisruptionBudget
       name: fastgate
 
-# Production-specific config overrides
+# Production-specific complete config.yaml replacement
 configMapGenerator:
   - name: fastgate-config
     behavior: replace
-    literals:
-      - logging.level=info
-      - modes.enforce=true
-      - modes.fail_open=false
-      - challenge.difficulty_bits=18  # Higher for production
+    files:
+      - config.yaml
 
 # Production secrets (managed by external secrets operator or sealed secrets)
 # secretGenerator:
