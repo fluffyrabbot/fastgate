@@ -29,7 +29,7 @@ export FASTGATE_TOKEN_SECRET="$(openssl rand -base64 32)"    # token.keys[curren
 export FASTGATE_CLUSTER_SECRET="$(openssl rand -base64 32)"  # cluster.secret_key
 ```
 
-Startup fails if either value is empty, or if it matches a key that has been published in this repository. In Kubernetes, `k8s/base/deployment.yaml` reads both from the `fastgate-secrets` Secret.
+Startup fails if either value is empty, matches a placeholder (`REPLACE_WITH_ACTUAL_SECRET`, raw or base64-encoded), or matches the decoded bytes of any key published in this repository (across all four base64/base64url encodings). Configuration files are decoded strictly with unknown YAML fields rejected. In Kubernetes, `k8s/base/deployment.yaml` reads both secrets from the externally provisioned `fastgate-secrets` Secret.
 
 ### 2. Configure Trusted Proxies (CRITICAL)
 
@@ -96,12 +96,14 @@ webauthn:
   rp_name: "Example Application"
   rp_origins:
     - "https://example.com"      # MUST use HTTPS in production
+  trusted_attestation_roots_file: "/etc/fastgate/webauthn-roots.pem"
 ```
 
 **Security Notes:**
 - `rp_id` must match the domain serving FastGate
 - Origins must use HTTPS (browsers reject WebAuthn over HTTP except localhost)
-- Attestation is validated against the WebAuthn specification
+- Attestation is verified fail-closed against `trusted_attestation_roots_file`: `fmt: "none"`, self-attestation (missing `x5c`), all-zero AAGUIDs, CA leaf certs, and untrusted certificate chains are rejected with `400 {"error":"attestation_not_trusted"}` (falling back to PoW)
+- Clearance JWT TTL matches `cookie.max_age_sec` 1:1
 
 ### 5. Challenge Configuration
 
@@ -147,7 +149,7 @@ policy:
 
 ### Implemented Protections
 
-✅ **Challenge Replay Prevention** - Challenges consumed before verification
+✅ **Challenge Replay Prevention** - Single-use PoW challenge `jti` tracking (bounded LRU/TTL map, consumed atomically before PoW verification) and single-use WebAuthn session consumption before verification
 ✅ **Origin Validation** - Explicit origin checks for WebAuthn
 ✅ **Request Smuggling Detection** - Dual Content-Length/Transfer-Encoding headers rejected
 ✅ **Open Redirect Prevention** - URL decoding to prevent encoding bypasses
@@ -203,8 +205,8 @@ policy:
 
 **Attack**: Attacker attempts to register with software authenticator
 **Mitigation**:
-1. Attestation format validated (packed, fido-u2f, etc.)
-2. Test authenticators rejected if using known test AAGUID
+1. Only `tpm`, `apple`, `android-safetynet`, and `packed` with a verified `x5c` certificate chain are accepted (`fmt: "none"` and self-attestation are rejected)
+2. Leaf certificate chain is verified against `trusted_attestation_roots_file` (failing closed if unset or untrusted), CA leaf certs are rejected, and all-zero AAGUIDs are rejected
 3. Origin strictly validated against configured `rp_origins`
 4. Challenge consumed before verification (prevents replay)
 
@@ -229,7 +231,7 @@ export FASTGATE_TOKEN_SECRET=$(openssl rand -base64 32)
 export FASTGATE_CLUSTER_SECRET=$(openssl rand -base64 32)
 ```
 
-Update config loader to read from environment (custom implementation required).
+These environment variables are applied directly by `config.Load` (along with `FASTGATE_INTERNAL_AUTH_TOKEN`, `FASTGATE_TAXII_PASSWORD`, and `FASTGATE_TAXII_TOKEN`).
 
 ### File Permissions
 

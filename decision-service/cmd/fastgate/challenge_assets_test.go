@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +61,11 @@ func TestChallengeAssetsServingContract(t *testing.T) {
 				}
 				if tt.body != "" && res.Body.String() != tt.body {
 					t.Fatalf("%s: unexpected body %q", tt.path, res.Body.String())
+				}
+				if strings.HasPrefix(tt.path, prefix+"/") && tt.status == 200 {
+					if got := res.Header().Get("Content-Security-Policy"); got != challengeCSP {
+						t.Fatalf("%s: CSP = %q, want %q", tt.path, got, challengeCSP)
+					}
 				}
 			}
 			redirect := httptest.NewRecorder()

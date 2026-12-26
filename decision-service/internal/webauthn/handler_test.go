@@ -1,9 +1,11 @@
 package webauthn
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,6 +54,7 @@ func newTestHandler(t *testing.T) *Handler {
 	if err != nil {
 		t.Fatalf("failed to create handler: %v", err)
 	}
+	t.Cleanup(h.Close)
 
 	return h
 }
@@ -301,7 +304,8 @@ func TestFinishRegistration_ChallengeIDTooLong(t *testing.T) {
 func TestFinishRegistration_ChallengeNotFound(t *testing.T) {
 	h := newTestHandler(t)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/challenge/complete/webauthn?challenge_id=nonexistent", strings.NewReader("{}"))
+	// Valid 22-char base64url challenge_id that does not exist in store.
+	req := httptest.NewRequest(http.MethodPost, "/v1/challenge/complete/webauthn?challenge_id=AAAAAAAAAAAAAAAAAAAAAA", strings.NewReader("{}"))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
@@ -318,6 +322,63 @@ func TestFinishRegistration_ChallengeNotFound(t *testing.T) {
 		if resp["error"] != "challenge_not_found" {
 			t.Errorf("expected error 'challenge_not_found' or 'invalid_attestation', got %q", resp["error"])
 		}
+	}
+}
+
+func TestFinishRegistration_RejectsMalformedChallengeID(t *testing.T) {
+	h := newTestHandler(t)
+	h.RateLimiter = nil
+	for _, bad := range []string{"nonexistent", "abc%0Adef", "AAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAA!A"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/challenge/complete/webauthn?challenge_id="+bad, strings.NewReader("{}"))
+		w := httptest.NewRecorder()
+		h.FinishRegistration(w, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"invalid_challenge_id"`) {
+			t.Errorf("bad challenge_id %q: got %d %s", bad, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestWebAuthnSlowPOSTReadDeadline(t *testing.T) {
+	h := newTestHandler(t)
+	h.Config.Server.ReadTimeoutMs = 150
+	h.RateLimiter = nil
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/challenge/webauthn", h.BeginRegistration)
+	mux.HandleFunc("/v1/challenge/complete/webauthn", h.FinishRegistration)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	for _, path := range []string{
+		"/v1/challenge/webauthn",
+		"/v1/challenge/complete/webauthn?challenge_id=AAAAAAAAAAAAAAAAAAAAAA",
+	} {
+		t.Run(path, func(t *testing.T) {
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+			start := time.Now()
+			req := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{", path)
+			if _, err := conn.Write([]byte(req)); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil {
+				t.Fatalf("expected HTTP error response on slow POST timeout, got err: %v", err)
+			}
+			elapsed := time.Since(start)
+			if !strings.Contains(line, " 400 ") {
+				t.Fatalf("expected 400 on stalled body, got %q", line)
+			}
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("slow POST took too long: %v", elapsed)
+			}
+		})
 	}
 }
 

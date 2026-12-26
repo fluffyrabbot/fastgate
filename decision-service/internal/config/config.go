@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -13,14 +16,15 @@ import (
 )
 
 type ServerCfg struct {
-	Listen            string      `yaml:"listen"`
-	TLSEnabled        bool        `yaml:"tls_enabled"`
-	TLSCertFile       string      `yaml:"tls_cert_file"`
-	TLSKeyFile        string      `yaml:"tls_key_file"`
-	ReadTimeoutMs     int         `yaml:"read_timeout_ms"`
-	WriteTimeoutMs    int         `yaml:"write_timeout_ms"`
-	TrustedProxies    []string    `yaml:"trusted_proxies"`     // CIDR ranges of trusted proxies (e.g., ["10.0.0.0/8", "172.16.0.0/12"])
-	TrustedProxyCIDRs []*net.IPNet `yaml:"-"` // Parsed CIDR ranges (populated during Load)
+	Listen            string       `yaml:"listen"`
+	InternalAuthToken string       `yaml:"internal_auth_token"`
+	TLSEnabled        bool         `yaml:"tls_enabled"`
+	TLSCertFile       string       `yaml:"tls_cert_file"`
+	TLSKeyFile        string       `yaml:"tls_key_file"`
+	ReadTimeoutMs     int          `yaml:"read_timeout_ms"`
+	WriteTimeoutMs    int          `yaml:"write_timeout_ms"`
+	TrustedProxies    []string     `yaml:"trusted_proxies"` // CIDR ranges of trusted proxies (e.g., ["10.0.0.0/8", "172.16.0.0/12"])
+	TrustedProxyCIDRs []*net.IPNet `yaml:"-"`               // Parsed CIDR ranges (populated during Load)
 }
 
 type ModesCfg struct {
@@ -56,6 +60,7 @@ type PathRule struct {
 type PolicyCfg struct {
 	ChallengeThreshold int        `yaml:"challenge_threshold"`
 	BlockThreshold     int        `yaml:"block_threshold"`
+	PolicyEpoch        string     `yaml:"policy_epoch"`
 	Paths              []PathRule `yaml:"paths"`
 	IPRPSThreshold     int        `yaml:"ip_rps_threshold"`
 	TokenRPSThreshold  int        `yaml:"token_rps_threshold"`
@@ -68,10 +73,8 @@ type PolicyCfg struct {
 type ChallengeCfg struct {
 	DifficultyBits int     `yaml:"difficulty_bits"`
 	TTLSec         int     `yaml:"ttl_sec"`
-	MaxRetries     int     `yaml:"max_retries"`
-	// StoreCapacity removed (stateless)
-	NonceRPSLimit  float64 `yaml:"nonce_rps_limit"`   // Per-IP RPS limit for /challenge/nonce
-	RetryAfterSec  int     `yaml:"retry_after_sec"`   // Retry-After header value
+	NonceRPSLimit  float64 `yaml:"nonce_rps_limit"` // Per-IP RPS limit for /challenge/nonce
+	RetryAfterSec  int     `yaml:"retry_after_sec"` // Retry-After header value
 }
 
 type LoggingCfg struct {
@@ -79,11 +82,18 @@ type LoggingCfg struct {
 }
 
 type WebAuthnCfg struct {
-	Enabled   bool     `yaml:"enabled"`
-	RPID      string   `yaml:"rp_id"`
-	RPName    string   `yaml:"rp_name"`
-	RPOrigins []string `yaml:"rp_origins"`
-	TTLSec    int      `yaml:"ttl_sec"`
+	Enabled                     bool     `yaml:"enabled"`
+	RPID                        string   `yaml:"rp_id"`
+	RPName                      string   `yaml:"rp_name"`
+	RPOrigins                   []string `yaml:"rp_origins"`
+	TTLSec                      int      `yaml:"ttl_sec"`
+	TrustedAttestationRootsFile string   `yaml:"trusted_attestation_roots_file"`
+}
+
+type ThreatIntelServerAuthCfg struct {
+	Username    string `yaml:"username"`
+	Password    string `yaml:"password"`
+	BearerToken string `yaml:"bearer_token"`
 }
 
 type ThreatIntelPeer struct {
@@ -96,9 +106,10 @@ type ThreatIntelPeer struct {
 }
 
 type ThreatIntelCfg struct {
-	Enabled       bool              `yaml:"enabled"`
-	CacheCapacity int               `yaml:"cache_capacity"`
-	Peers         []ThreatIntelPeer `yaml:"peers"`
+	Enabled       bool                     `yaml:"enabled"`
+	CacheCapacity int                      `yaml:"cache_capacity"`
+	ServerAuth    ThreatIntelServerAuthCfg `yaml:"server_auth"`
+	Peers         []ThreatIntelPeer        `yaml:"peers"`
 	AutoPublish   struct {
 		Enabled       bool `yaml:"enabled"`
 		MinConfidence int  `yaml:"min_confidence"`
@@ -107,10 +118,11 @@ type ThreatIntelCfg struct {
 }
 
 type ProxyRoute struct {
-	Host    string `yaml:"host"`
-	Path    string `yaml:"path"`
-	Origin  string `yaml:"origin"`
-	PathRe  *regexp.Regexp
+	Host     string `yaml:"host"`
+	Path     string `yaml:"path"`
+	Origin   string `yaml:"origin"`
+	Audience string `yaml:"audience"`
+	PathRe   *regexp.Regexp
 }
 
 type ProxyCfg struct {
@@ -133,18 +145,13 @@ type ProxyCfg struct {
 		SuccessThreshold        int  `yaml:"success_threshold"`
 		TimeoutSec              int  `yaml:"timeout_sec"`
 		MinimumRequestThreshold int  `yaml:"minimum_request_threshold"`
-		SlidingWindowSec        int  `yaml:"sliding_window_sec"`
 	} `yaml:"circuit_breaker"`
 }
 
-// ClusterCfg defines the Sovereign Mesh configuration
+// ClusterCfg defines the Sovereign Mesh configuration.
 type ClusterCfg struct {
-	Enabled     bool     `yaml:"enabled"`
-	BindAddr    string   `yaml:"bind_addr"`    // UDP/TCP bind for gossip (e.g., "0.0.0.0:7946")
-	Advertise   string   `yaml:"advertise"`    // Address to advertise to others
-	SeedNodes   []string `yaml:"seed_nodes"`   // Initial peers to join
-	SecretKey   string   `yaml:"secret_key"`   // Shared secret for gossip encryption (32-byte base64)
-	Region      string   `yaml:"region"`       // Logic region (e.g., "us-west")
+	Enabled   bool   `yaml:"enabled"`
+	SecretKey string `yaml:"secret_key"` // Shared secret (32-byte base64)
 }
 
 type Config struct {
@@ -168,8 +175,12 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	var cfg Config
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
-		return nil, err
+	if len(bytes.TrimSpace(b)) > 0 {
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil {
+			return nil, err
+		}
 	}
 	applySecretEnv(&cfg)
 
@@ -193,11 +204,6 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Server.TrustedProxyCIDRs = append(cfg.Server.TrustedProxyCIDRs, ipNet)
 	}
-	// Cluster defaults
-	if cfg.Cluster.BindAddr == "" {
-		cfg.Cluster.BindAddr = "0.0.0.0:7946"
-	}
-	
 	// Cookie defaults
 	if cfg.Cookie.Name == "" {
 		cfg.Cookie.Name = "Clearance"
@@ -280,9 +286,6 @@ func Load(path string) (*Config, error) {
 	if cfg.Proxy.CircuitBreaker.MinimumRequestThreshold == 0 {
 		cfg.Proxy.CircuitBreaker.MinimumRequestThreshold = 3
 	}
-	if cfg.Proxy.CircuitBreaker.SlidingWindowSec == 0 {
-		cfg.Proxy.CircuitBreaker.SlidingWindowSec = 10
-	}
 	// Compile route path patterns
 	for i := range cfg.Proxy.Routes {
 		if cfg.Proxy.Routes[i].Path != "" {
@@ -303,16 +306,76 @@ const (
 	TokenSecretEnv = "FASTGATE_TOKEN_SECRET"
 	// ClusterSecretEnv replaces cluster.secret_key.
 	ClusterSecretEnv = "FASTGATE_CLUSTER_SECRET"
+	// InternalAuthTokenEnv sets server.internal_auth_token for NGINX /v1/authz authentication.
+	InternalAuthTokenEnv = "FASTGATE_INTERNAL_AUTH_TOKEN"
+	// TaxiiPasswordEnv sets threat_intel.server_auth.password.
+	TaxiiPasswordEnv = "FASTGATE_TAXII_PASSWORD"
+	// TaxiiTokenEnv sets threat_intel.server_auth.bearer_token.
+	TaxiiTokenEnv = "FASTGATE_TAXII_TOKEN"
 )
+
+const placeholderSecret = "REPLACE_WITH_ACTUAL_SECRET"
+
+var secretEncodings = []*base64.Encoding{
+	base64.RawURLEncoding,
+	base64.URLEncoding,
+	base64.RawStdEncoding,
+	base64.StdEncoding,
+}
+
+func decodeSecretBytes(s string) ([]byte, error) {
+	for _, enc := range secretEncodings {
+		if dec, err := enc.DecodeString(s); err == nil {
+			return dec, nil
+		}
+	}
+	return nil, errors.New("not valid base64 or base64url")
+}
 
 // publishedKeys are secrets that have appeared in this public repository.
 // They are rejected unless FASTGATE_ALLOW_TEST_KEYS=true.
 var publishedKeys = map[string]string{
 	"dGhpc2lzYXRlc3RrZXlkb25vdHVzZWlucHJvZHVjdGlvbg": "default test key",
+	"c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA": "config.example.yaml example key",
 	"fVh1Q67FXH0UxknQAlD5oY81V7W8Zc/r4kk71fUzL4w=":   "former config.production.yaml example key",
 	"9Oe1WU4wl9ZxOGdniVMQdPBUxA4W1W13Pu1J0LXNy9U=":   "former config.production.yaml example key",
 	"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY=":   "former config.yaml backup key",
 	"n2QPMu8s62OVTZyIPnuHs6kA3sQgO1DWywx0kLfpqDA=":   "former config.yaml backup key",
+}
+
+var publishedKeyHashes map[[32]byte]string
+
+func init() {
+	publishedKeyHashes = make(map[[32]byte]string, len(publishedKeys))
+	for key, name := range publishedKeys {
+		if dec, err := decodeSecretBytes(key); err == nil {
+			publishedKeyHashes[sha256.Sum256(dec)] = name
+		}
+	}
+}
+
+func isPlaceholderSecret(raw string) bool {
+	if strings.EqualFold(strings.TrimSpace(raw), placeholderSecret) {
+		return true
+	}
+	if dec, err := decodeSecretBytes(raw); err == nil {
+		if strings.EqualFold(strings.TrimSpace(string(dec)), placeholderSecret) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupPublishedKey(raw string) (string, bool) {
+	if name, ok := publishedKeys[raw]; ok {
+		return name, true
+	}
+	if dec, err := decodeSecretBytes(raw); err == nil {
+		if name, ok := publishedKeyHashes[sha256.Sum256(dec)]; ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 func applySecretEnv(cfg *Config) {
@@ -325,29 +388,81 @@ func applySecretEnv(cfg *Config) {
 	if v := os.Getenv(ClusterSecretEnv); v != "" {
 		cfg.Cluster.SecretKey = v
 	}
+	if v := os.Getenv(InternalAuthTokenEnv); v != "" {
+		cfg.Server.InternalAuthToken = v
+	}
+	if v := os.Getenv(TaxiiPasswordEnv); v != "" {
+		cfg.ThreatIntel.ServerAuth.Password = v
+	}
+	if v := os.Getenv(TaxiiTokenEnv); v != "" {
+		cfg.ThreatIntel.ServerAuth.BearerToken = v
+	}
 }
 
 func (c *Config) CookieMaxAge() time.Duration {
 	return time.Duration(c.Cookie.MaxAgeSec) * time.Second
 }
 
+// EffectivePolicyEpoch returns the policy epoch bound into clearance tokens.
+// During UnderAttack mode, a distinct ":uam" suffix invalidates pre-attack
+// clearances while allowing newly solved UAM clearances to succeed.
+func (c *Config) EffectivePolicyEpoch() string {
+	if c == nil {
+		return ""
+	}
+	if c.Modes.UnderAttack {
+		return c.Policy.PolicyEpoch + ":uam"
+	}
+	return c.Policy.PolicyEpoch
+}
+
+// RouteAudience resolves the configured audience for a multi-origin proxy route
+// matching host and canonicalPath using the same conjunction semantics as proxy.
+func (c *Config) RouteAudience(host, canonicalPath string) string {
+	if c == nil || c.Proxy.Origin != "" {
+		return ""
+	}
+	for _, route := range c.Proxy.Routes {
+		if route.Host != "" && host != route.Host {
+			continue
+		}
+		if route.PathRe != nil && !route.PathRe.MatchString(canonicalPath) {
+			continue
+		}
+		return route.Audience
+	}
+	return ""
+}
+
 func (c *Config) Validate() error {
-	// SECURITY: Reject known test keys to prevent production deployment with defaults
-	// Can be bypassed with FASTGATE_ALLOW_TEST_KEYS=true for development/testing only
+	// SECURITY (FG-16): Always reject placeholder secret literals (raw or base64-encoded).
+	if isPlaceholderSecret(c.Cluster.SecretKey) {
+		return fmt.Errorf("SECURITY: placeholder secret detected in cluster.secret_key - set %s to a real secret", ClusterSecretEnv)
+	}
+	for kid, key := range c.Token.Keys {
+		if isPlaceholderSecret(key) {
+			return fmt.Errorf("SECURITY: placeholder secret detected in token.keys[%s] - set %s to a real secret", kid, TokenSecretEnv)
+		}
+	}
+	if c.Server.InternalAuthToken != "" && isPlaceholderSecret(c.Server.InternalAuthToken) {
+		return fmt.Errorf("SECURITY: placeholder secret detected in server.internal_auth_token - set %s to a real secret", InternalAuthTokenEnv)
+	}
+
+	// SECURITY (FG-05): Reject known published keys across all base64 encodings.
+	// Can be bypassed with FASTGATE_ALLOW_TEST_KEYS=true for development/testing only.
 	allowTestKeys := os.Getenv("FASTGATE_ALLOW_TEST_KEYS") == "true"
 
 	if !allowTestKeys {
-		if name, ok := publishedKeys[c.Cluster.SecretKey]; ok {
+		if name, ok := lookupPublishedKey(c.Cluster.SecretKey); ok {
 			return fmt.Errorf("SECURITY: %s detected in cluster.secret_key - set %s to a new secret (use 'openssl rand -base64 32')", name, ClusterSecretEnv)
 		}
 
 		for kid, key := range c.Token.Keys {
-			if name, ok := publishedKeys[key]; ok {
+			if name, ok := lookupPublishedKey(key); ok {
 				return fmt.Errorf("SECURITY: %s detected in token.keys[%s] - set %s to a new secret (use 'openssl rand -base64 32')", name, kid, TokenSecretEnv)
 			}
 		}
 	} else {
-		// Warn when running with test keys
 		fmt.Println("⚠️  WARNING: Running with FASTGATE_ALLOW_TEST_KEYS=true - test keys are ALLOWED")
 		fmt.Println("⚠️  This is UNSAFE for production. Only use for development/testing.")
 	}
@@ -419,9 +534,6 @@ func (c *Config) Validate() error {
 	if c.Challenge.TTLSec <= 0 || c.Challenge.TTLSec > 300 {
 		return fmt.Errorf("challenge.ttl_sec must be in (0, 300], got %d", c.Challenge.TTLSec)
 	}
-	if c.Challenge.MaxRetries < 0 || c.Challenge.MaxRetries > 5 {
-		return fmt.Errorf("challenge.max_retries must be in [0,5], got %d", c.Challenge.MaxRetries)
-	}
 
 	// Token validation
 	if c.Token.CurrentKID == "" || len(c.Token.Keys) == 0 {
@@ -468,6 +580,9 @@ func (c *Config) Validate() error {
 			}
 			if !strings.HasPrefix(peer.URL, "http://") && !strings.HasPrefix(peer.URL, "https://") {
 				return fmt.Errorf("threat_intel.peers[%d].url must start with http:// or https://", i)
+			}
+			if c.Modes.Enforce && !strings.HasPrefix(peer.URL, "https://") {
+				return fmt.Errorf("threat_intel.peers[%d].url must use https:// in enforce mode", i)
 			}
 			if peer.CollectionID == "" {
 				return fmt.Errorf("threat_intel.peers[%d].collection_id required", i)
@@ -541,9 +656,6 @@ func (c *Config) Validate() error {
 			}
 			if c.Proxy.CircuitBreaker.MinimumRequestThreshold < 0 || c.Proxy.CircuitBreaker.MinimumRequestThreshold > 1000 {
 				return fmt.Errorf("proxy.circuit_breaker.minimum_request_threshold must be in [0, 1000], got %d", c.Proxy.CircuitBreaker.MinimumRequestThreshold)
-			}
-			if c.Proxy.CircuitBreaker.SlidingWindowSec <= 0 || c.Proxy.CircuitBreaker.SlidingWindowSec > 3600 {
-				return fmt.Errorf("proxy.circuit_breaker.sliding_window_sec must be in (0, 3600], got %d", c.Proxy.CircuitBreaker.SlidingWindowSec)
 			}
 		}
 	}

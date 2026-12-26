@@ -32,7 +32,8 @@ token:
   issuer: "fastgate"
   skew_sec: 30
   keys:
-    v1: "c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA"  # base64url secret (example only)
+    # SECURITY: Supplied via FASTGATE_TOKEN_SECRET; startup fails if empty.
+    v1: ""
   current_kid: "v1"
 
 policy:
@@ -54,8 +55,6 @@ policy:
 challenge:
   difficulty_bits: 16  # keep small for dev; raise in prod (e.g., 18-20)
   ttl_sec: 60
-  max_retries: 2
-  store_capacity: 100000  # Challenge store LRU capacity (default: 100000)
   nonce_rps_limit: 3.0    # Per-IP RPS limit for /challenge/nonce (default: 3.0)
   retry_after_sec: 2      # Retry-After header value when rate limited (default: 2)
 

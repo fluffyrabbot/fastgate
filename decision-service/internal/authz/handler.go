@@ -1,11 +1,15 @@
 package authz
 
 import (
+	"context"
+	"crypto/subtle"
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +24,42 @@ import (
 	"fastgate/decision-service/internal/token"
 )
 
+const maxPublishQueueSize = 1024
+
+// Decision represents the authorization outcome.
+// The zero value (DecisionInvalid) is fail-closed.
+type Decision uint8
+
+const (
+	DecisionInvalid Decision = iota
+	DecisionAllow
+	DecisionChallenge
+	DecisionBlock
+)
+
+// AuthzInput holds canonicalized request metadata passed directly into Authorize.
+type AuthzInput struct {
+	Method        string
+	CanonicalPath string
+	RawURI        string
+	ClientIP      string
+	WSUpgrade     bool
+	UserAgent     string
+	HasLang       bool
+	RawToken      string
+	Audience      string
+	AcquireWS     bool
+}
+
+// AuthzResult holds the outcome of Authorize.
+type AuthzResult struct {
+	Decision Decision
+	Cookie   *http.Cookie
+	Reasons  []string
+	Score    int
+	WSLease  *WSLease
+}
+
 // ShadowResult captures a non-authoritative comparison between the compiled
 // sparse decision tree (internal/policy) and the legacy additive score.
 type ShadowResult struct {
@@ -32,12 +72,23 @@ type ShadowResult struct {
 
 type scoreSignals struct {
 	intelConfidence int
+	intelBoost      int
+	intelMatched    bool
 	pathBaseRisk    int
 	ipRPS           float64
 	tokRPS          float64
 }
 
-// Pool for hash.Hash64 to reduce allocations in WebSocket path
+type threatPublishJob struct {
+	ip          string
+	indType     intel.IndicatorType
+	score       int
+	reasons     []string
+	publishFeed bool
+	ttl         time.Duration
+}
+
+// Pool for hash.Hash64 to reduce allocations in fallback WebSocket token keying.
 var hashPool = sync.Pool{
 	New: func() interface{} { return fnv.New64a() },
 }
@@ -51,113 +102,149 @@ type Handler struct {
 	WSConcTok   *rate.Concurrency
 	IntelStore  *intel.Store
 	TAXIIServer *intel.TAXIIServer
+	// StrictAuthzPeer, when true, requires NGINX HTTP /v1/authz callers to pass
+	// InternalAuthToken, TrustedProxyCIDRs, or loopback peer checks.
+	StrictAuthzPeer bool
 	// ShadowObserver, when non-nil, receives shadow-mode comparisons between
 	// internal/policy.Evaluate and the legacy additive threshold rule without
 	// altering authz decisions or double-counting rate limiters.
 	ShadowObserver func(ShadowResult)
+
+	publishMu     sync.Mutex
+	publishQueue  []threatPublishJob
+	publishQueued map[string]struct{}
+	publishActive bool
 }
 
 func NewHandler(cfg *config.Config, kr *token.Keyring) *Handler {
 	return &Handler{
 		Cfg:       cfg,
 		Keyring:   kr,
-		IPRPS:     rate.NewSlidingRPS(10), // ~10s sliding window
+		IPRPS:     rate.NewSlidingRPS(10),
 		TokenRPS:  rate.NewSlidingRPS(10),
-		WSConcIP:  rate.NewConcurrency(50000), // bounded maps
+		WSConcIP:  rate.NewConcurrency(50000),
 		WSConcTok: rate.NewConcurrency(50000),
 	}
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// Authorize evaluates a canonicalized request and returns a fail-closed AuthzResult.
+// It is the single owner of AuthzDecision metrics and WebSocket lease acquisition/rollback.
+func (h *Handler) Authorize(ctx context.Context, in AuthzInput) AuthzResult {
 	start := time.Now()
 	defer func() {
 		metrics.AuthzDuration.Observe(time.Since(start).Seconds())
 	}()
 
-	// Short-circuit in Observe mode: allow and opportunistically set cookie.
+	// Observe mode: allow without minting enforce-capable clearance cookies.
 	if !h.Cfg.Modes.Enforce {
-		if tokenStr, err := h.Keyring.Sign("low", h.Cfg.CookieMaxAge()); err == nil {
-			http.SetCookie(w, httputil.BuildCookie(h.Cfg, tokenStr))
-			metrics.ClearanceIssued.Inc()
-		}
 		metrics.AuthzDecision.WithLabelValues("allow").Inc()
-		w.WriteHeader(http.StatusNoContent)
-		return
+		return AuthzResult{Decision: DecisionAllow}
 	}
 
-	// Parse headers once to avoid repeated lookups
-	method := r.Header.Get("X-Original-Method")
-	if method == "" {
-		method = r.Method
-	}
-	uri := r.Header.Get("X-Original-URI")
-	if uri == "" {
-		uri = r.URL.RequestURI()
-	}
-	clientIP := r.Header.Get("X-Client-IP")
-	wsUpgrade := strings.EqualFold(r.Header.Get("X-WS-Upgrade"), "websocket")
-	ua := r.Header.Get("User-Agent")
-	hasLang := r.Header.Get("Accept-Language") != ""
-
-	// Try existing clearance.
-	var rawTok string
-	if c, err := r.Cookie(h.Cfg.Cookie.Name); err == nil {
-		rawTok = c.Value
+	canonicalIP := in.ClientIP
+	if _, normIP, ok := intel.ClassifyIP(in.ClientIP); ok {
+		canonicalIP = normIP
 	}
 
-	// Validate token with small safety window (minLeft) so we don't let a near-expiry token start a WS.
+	// Validate existing clearance token with small safety window for WS upgrades.
+	var claims *token.ClearanceClaims
 	var tokValid bool
-	if rawTok != "" {
-		if _, ok, _ := h.Keyring.Verify(rawTok, 2*time.Minute); ok {
+	if in.RawToken != "" {
+		var ok bool
+		var err error
+		claims, ok, err = h.Keyring.Verify(in.RawToken, 2*time.Minute)
+		if ok && err == nil && claims != nil &&
+			claims.Mode != "observe" &&
+			claims.PolicyEpoch == h.Cfg.EffectivePolicyEpoch() &&
+			(in.Audience == "" || slices.Contains(claims.Audience, in.Audience)) {
 			tokValid = true
 		} else {
 			metrics.InvalidTokens.Inc()
 		}
 	}
 
-	// If we already have a valid token and it's a WS upgrade, enforce concurrency caps first.
-	// Only if caps pass do we ALLOW immediately.
-	if tokValid && wsUpgrade {
-		ok, ipAcq, tokAcq, reason := h.tryAcquireWS(clientIP, rawTok)
-		if !ok {
-			// Release anything we might have acquired (defensive).
-			if ipAcq {
-				h.WSConcIP.Release(h.wsIPKey(clientIP))
+	// Mandatory abuse controls run BEFORE any valid-token shortcut.
+	var pre scoreSignals
+	if h.IntelStore != nil && canonicalIP != "" {
+		if ind, found := h.IntelStore.CheckIP(canonicalIP); found {
+			conf := ind.Confidence
+			if conf < 0 {
+				conf = 0
+			} else if conf > 100 {
+				conf = 100
 			}
-			if tokAcq {
-				h.WSConcTok.Release(h.wsTokKey(rawTok))
+			pre.intelMatched = true
+			pre.intelConfidence = conf
+			pre.intelBoost = conf / 2 // clamped to [0, 50]
+			metrics.ThreatIntelMatches.WithLabelValues(string(ind.Type), ind.Source).Inc()
+		}
+	}
+	if canonicalIP != "" && h.Cfg.Policy.IPRPSThreshold > 0 {
+		pre.ipRPS = h.IPRPS.Add("ip:" + canonicalIP)
+		metrics.RateLimiterEntries.WithLabelValues("ip_rps").Set(float64(h.IPRPS.Len()))
+	}
+
+	if tokValid {
+		if h.Cfg.Policy.IPRPSThreshold > 0 && pre.ipRPS > float64(h.Cfg.Policy.IPRPSThreshold) {
+			if pre.ipRPS > float64(h.Cfg.Policy.IPRPSThreshold)*2 {
+				reasons := []string{"ip_rps_hard_limit"}
+				score := h.Cfg.Policy.BlockThreshold
+				metrics.AuthzDecision.WithLabelValues("block").Inc()
+				if in.WSUpgrade {
+					metrics.WSUpgrades.WithLabelValues("deny").Inc()
+				}
+				h.logDecisionBlock(ctx, canonicalIP, in, score, reasons)
+				h.enqueueThreatPublish(canonicalIP, score, reasons)
+				return AuthzResult{
+					Decision: DecisionBlock,
+					Reasons:  reasons,
+					Score:    score,
+				}
 			}
 			metrics.AuthzDecision.WithLabelValues("challenge").Inc()
-			metrics.WSUpgrades.WithLabelValues("deny").Inc()
-			setReasonHeaders(w, []string{reason}, 0)
-			http.Error(w, "challenge", http.StatusUnauthorized)
-			return
+			if in.WSUpgrade {
+				metrics.WSUpgrades.WithLabelValues("deny").Inc()
+			}
+			return AuthzResult{
+				Decision: DecisionChallenge,
+				Reasons:  []string{"ip_rps"},
+				Score:    h.Cfg.Policy.ChallengeThreshold,
+			}
 		}
-		// Caps passed; allow and defer release to proxy lifecycle.
-		metrics.WSUpgrades.WithLabelValues("allow").Inc()
-		metrics.AuthzDecision.WithLabelValues("allow").Inc()
-		// No need to reissue cookie; it's already valid, but refreshing is OK to reduce future near-expiry.
-		if tokenStr, err := h.Keyring.Sign("low", h.Cfg.CookieMaxAge()); err == nil {
-			http.SetCookie(w, httputil.BuildCookie(h.Cfg, tokenStr))
-			metrics.ClearanceIssued.Inc()
+
+		// Clean valid token (no positive threat-intel hit): take fast path.
+		if !pre.intelMatched || pre.intelBoost == 0 {
+			if in.WSUpgrade {
+				var lease *WSLease
+				if in.AcquireWS {
+					var reason string
+					lease, reason = h.tryAcquireWS(canonicalIP, h.wsSessionKey(claims, in.RawToken))
+					if reason != "" {
+						metrics.AuthzDecision.WithLabelValues("challenge").Inc()
+						metrics.WSUpgrades.WithLabelValues("deny").Inc()
+						return AuthzResult{
+							Decision: DecisionChallenge,
+							Reasons:  []string{reason},
+							Score:    0,
+						}
+					}
+				}
+				metrics.WSUpgrades.WithLabelValues("allow").Inc()
+				metrics.AuthzDecision.WithLabelValues("allow").Inc()
+				// Do not blindly extend/re-sign clearance cookies on WS upgrades.
+				return AuthzResult{
+					Decision: DecisionAllow,
+					WSLease:  lease,
+				}
+			}
+			metrics.AuthzDecision.WithLabelValues("allow").Inc()
+			return AuthzResult{Decision: DecisionAllow}
 		}
-		// Defer lease release until proxy completes upgrade and connection closes.
-		h.setWSLeaseHeader(w, ipAcq, clientIP, tokAcq, rawTok)
-		w.WriteHeader(http.StatusNoContent)
-		return
+		// Threat-intel hit with boost > 0: fall through to full scoring reusing pre signals.
 	}
 
-	// Valid token and not a WS ⇒ allow immediately.
-	if tokValid && !wsUpgrade {
-		metrics.AuthzDecision.WithLabelValues("allow").Inc()
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
-	// Otherwise, compute risk & decide (covers non-token flows and invalid/near-expiry tokens).
-	// Compute score with pre-parsed headers
-	hadInvalidToken := rawTok != "" && !tokValid
-	score, reasons, signals := h.computeScoreWithSignals(method, uri, clientIP, wsUpgrade, hadInvalidToken, ua, hasLang)
+	hadInvalidToken := in.RawToken != "" && !tokValid
+	score, reasons, signals := h.computeScoreWithSignals(in, canonicalIP, hadInvalidToken, pre)
 
 	if h.Cfg.Modes.UnderAttack {
 		score += 15
@@ -166,13 +253,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if h.ShadowObserver != nil {
 		features := policy.ExtractFeatures(
-			method,
+			in.Method,
 			signals.pathBaseRisk,
 			signals.intelConfidence,
-			wsUpgrade,
+			in.WSUpgrade,
 			hadInvalidToken,
-			ua,
-			hasLang,
+			in.UserAgent,
+			in.HasLang,
 			signals.ipRPS,
 			h.Cfg.Policy.IPRPSThreshold,
 			signals.tokRPS,
@@ -190,172 +277,256 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Decision tree (block/challenge/allow)
-	if score >= h.Cfg.Policy.BlockThreshold {
+	if score >= h.Cfg.Policy.BlockThreshold || (pre.intelMatched && pre.intelBoost >= h.Cfg.Policy.BlockThreshold) {
 		metrics.AuthzDecision.WithLabelValues("block").Inc()
-		if wsUpgrade {
+		if in.WSUpgrade {
 			metrics.WSUpgrades.WithLabelValues("deny").Inc()
 		}
-
-		// Security event logging with full context
-		logger := httputil.GetLogger(r.Context())
-		logger.Warn().
-			Str("decision", "block").
-			Str("request_id", httputil.GetRequestID(r.Context())).
-			Str("client_ip", clientIP).
-			Str("user_agent", ua).
-			Int("score", score).
-			Interface("reasons", reasons).
-			Str("method", method).
-			Str("uri", uri).
-			Msg("authz decision: blocked")
-
-		// Auto-publish to threat intel
-		if h.IntelStore != nil && h.TAXIIServer != nil && clientIP != "" {
-			go h.publishThreat(clientIP, score, reasons)
+		h.logDecisionBlock(ctx, canonicalIP, in, score, reasons)
+		h.enqueueThreatPublish(canonicalIP, score, reasons)
+		return AuthzResult{
+			Decision: DecisionBlock,
+			Reasons:  reasons,
+			Score:    score,
 		}
-
-		setReasonHeaders(w, reasons, score)
-		http.Error(w, "blocked", http.StatusForbidden)
-		return
 	}
 
-	if score >= h.Cfg.Policy.ChallengeThreshold {
+	if score >= h.Cfg.Policy.ChallengeThreshold || (pre.intelMatched && pre.intelBoost >= h.Cfg.Policy.ChallengeThreshold) {
 		metrics.AuthzDecision.WithLabelValues("challenge").Inc()
-		if wsUpgrade {
+		if in.WSUpgrade {
 			metrics.WSUpgrades.WithLabelValues("deny").Inc()
 		}
-
-		// Security event logging with full context
 		if h.Cfg.Logging.Level == "debug" {
-			logger := httputil.GetLogger(r.Context())
+			logger := httputil.GetLogger(ctx)
 			logger.Debug().
 				Str("decision", "challenge").
-				Str("request_id", httputil.GetRequestID(r.Context())).
-				Str("client_ip", clientIP).
-				Str("user_agent", ua).
+				Str("request_id", httputil.GetRequestID(ctx)).
+				Str("client_ip", canonicalIP).
+				Str("user_agent", in.UserAgent).
 				Int("score", score).
 				Interface("reasons", reasons).
-				Str("method", method).
-				Str("uri", uri).
+				Str("method", in.Method).
+				Str("uri", logURI(in)).
 				Msg("authz decision: challenge")
 		}
-
-		setReasonHeaders(w, reasons, score)
-		http.Error(w, "challenge", http.StatusUnauthorized)
-		return
+		return AuthzResult{
+			Decision: DecisionChallenge,
+			Reasons:  reasons,
+			Score:    score,
+		}
 	}
 
-	// ALLOW path: issue clearance; for WS, enforce per-IP (no-token) concurrency caps.
-	tokenStr, err := h.Keyring.Sign("low", h.Cfg.CookieMaxAge())
-	if err == nil {
-		http.SetCookie(w, httputil.BuildCookie(h.Cfg, tokenStr))
-		metrics.ClearanceIssued.Inc()
-	}
-	if wsUpgrade {
-		ok, ipAcq, _, reason := h.tryAcquireWS(clientIP, "") // no per-token cap without a valid token
-		if !ok {
-			if ipAcq {
-				h.WSConcIP.Release(h.wsIPKey(clientIP))
+	var lease *WSLease
+	if in.WSUpgrade {
+		if in.AcquireWS {
+			var reason string
+			lease, reason = h.tryAcquireWS(canonicalIP, "")
+			if reason != "" {
+				metrics.AuthzDecision.WithLabelValues("challenge").Inc()
+				metrics.WSUpgrades.WithLabelValues("deny").Inc()
+				return AuthzResult{
+					Decision: DecisionChallenge,
+					Reasons:  append(reasons, reason),
+					Score:    score,
+				}
 			}
-			metrics.AuthzDecision.WithLabelValues("challenge").Inc()
-			metrics.WSUpgrades.WithLabelValues("deny").Inc()
-			setReasonHeaders(w, append(reasons, reason), score)
-			http.Error(w, "challenge", http.StatusUnauthorized)
-			return
 		}
 		metrics.WSUpgrades.WithLabelValues("allow").Inc()
-		h.setWSLeaseHeader(w, ipAcq, clientIP, false, "") // release IP lease after proxy finishes
 	}
-	metrics.AuthzDecision.WithLabelValues("allow").Inc()
 
-	// Debug logging
+	var cookie *http.Cookie
+	if !tokValid {
+		if tokenStr, err := h.Keyring.SignWithOptions("low", h.Cfg.CookieMaxAge(), token.SignOptions{
+			Mode:        "enforce",
+			PolicyEpoch: h.Cfg.EffectivePolicyEpoch(),
+			Audience:    in.Audience,
+		}); err == nil {
+			cookie = httputil.BuildCookie(h.Cfg, tokenStr)
+			metrics.ClearanceIssued.Inc()
+		}
+	}
+
+	metrics.AuthzDecision.WithLabelValues("allow").Inc()
 	if h.Cfg.Logging.Level == "debug" {
-		logger := httputil.GetLogger(r.Context())
+		logger := httputil.GetLogger(ctx)
 		logger.Debug().
 			Str("decision", "allow").
-			Str("request_id", httputil.GetRequestID(r.Context())).
-			Str("client_ip", clientIP).
-			Str("user_agent", ua).
+			Str("request_id", httputil.GetRequestID(ctx)).
+			Str("client_ip", canonicalIP).
+			Str("user_agent", in.UserAgent).
 			Int("score", score).
 			Interface("reasons", reasons).
-			Str("method", method).
-			Str("uri", uri).
+			Str("method", in.Method).
+			Str("uri", logURI(in)).
 			Msg("authz decision: allow")
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	return AuthzResult{
+		Decision: DecisionAllow,
+		Cookie:   cookie,
+		Reasons:  reasons,
+		Score:    score,
+		WSLease:  lease,
+	}
 }
 
-// ---- Scoring (unchanged except for reason details) ----
-
-func (h *Handler) computeScore(method, uri, clientIP string, wsUpgrade bool, hadInvalidToken bool, ua string, hasLang bool) (int, []string) {
-	score, reasons, _ := h.computeScoreWithSignals(method, uri, clientIP, wsUpgrade, hadInvalidToken, ua, hasLang)
-	return score, reasons
+func (h *Handler) logDecisionBlock(ctx context.Context, canonicalIP string, in AuthzInput, score int, reasons []string) {
+	logger := httputil.GetLogger(ctx)
+	logger.Warn().
+		Str("decision", "block").
+		Str("request_id", httputil.GetRequestID(ctx)).
+		Str("client_ip", canonicalIP).
+		Str("user_agent", in.UserAgent).
+		Int("score", score).
+		Interface("reasons", reasons).
+		Str("method", in.Method).
+		Str("uri", logURI(in)).
+		Msg("authz decision: blocked")
 }
 
-func (h *Handler) computeScoreWithSignals(method, uri, clientIP string, wsUpgrade bool, hadInvalidToken bool, ua string, hasLang bool) (int, []string, scoreSignals) {
-	score := 0
-	reasons := make([]string, 0, 8)
-	var signals scoreSignals
+func logURI(in AuthzInput) string {
+	if in.RawURI != "" {
+		return httputil.RedactURIForLog(in.RawURI)
+	}
+	return in.CanonicalPath
+}
 
-	// Check threat intelligence
-	if h.IntelStore != nil && clientIP != "" {
-		if ind, found := h.IntelStore.Check(intel.IndicatorIPv4, clientIP); found {
-			signals.intelConfidence = ind.Confidence
-			// Boost score based on confidence
-			boost := ind.Confidence / 2 // 0-50 points
-			score += boost
-			// Optimize: use simple reason code, confidence is logged separately via metrics
-			reasons = append(reasons, "threat_intel_ip")
-			metrics.ThreatIntelMatches.WithLabelValues(string(ind.Type), ind.Source).Inc()
+func (h *Handler) authorizeHTTPPeer(r *http.Request) bool {
+	if h.Cfg.Server.InternalAuthToken != "" {
+		got := r.Header.Get("X-FastGate-Internal-Auth")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(h.Cfg.Server.InternalAuthToken)) != 1 {
+			return false
 		}
 	}
+	if len(h.Cfg.Server.TrustedProxyCIDRs) > 0 {
+		return httputil.IsTrustedProxy(r, h.Cfg.Server.TrustedProxyCIDRs)
+	}
+	if h.StrictAuthzPeer && h.Cfg.Server.InternalAuthToken == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	}
+	return true
+}
 
-	// Path base risk (first match)
+// ServeHTTP is the NGINX HTTP /v1/authz adapter over Authorize.
+// It never acquires in-process WS leases because NGINX owns socket close lifecycles.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeHTTPPeer(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	method := r.Header.Get("X-Original-Method")
+	if method == "" {
+		method = r.Method
+	}
+	rawURI := r.Header.Get("X-Original-Path")
+	if rawURI == "" {
+		rawURI = r.Header.Get("X-Original-URI")
+	}
+	if rawURI == "" {
+		rawURI = r.URL.RequestURI()
+	}
+	canonicalPath, err := httputil.CanonicalizePath(rawURI)
+	if err != nil {
+		metrics.AuthzDecision.WithLabelValues("block").Inc()
+		setReasonHeaders(w, []string{"invalid_path"}, h.Cfg.Policy.BlockThreshold)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	var rawTok string
+	if c, err := r.Cookie(h.Cfg.Cookie.Name); err == nil {
+		rawTok = c.Value
+	}
+
+	res := h.Authorize(r.Context(), AuthzInput{
+		Method:        method,
+		CanonicalPath: canonicalPath,
+		RawURI:        rawURI,
+		ClientIP:      r.Header.Get("X-Client-IP"),
+		WSUpgrade:     strings.EqualFold(r.Header.Get("X-WS-Upgrade"), "websocket"),
+		UserAgent:     r.Header.Get("User-Agent"),
+		HasLang:       r.Header.Get("Accept-Language") != "",
+		RawToken:      rawTok,
+		Audience:      h.Cfg.RouteAudience(r.Host, canonicalPath),
+		AcquireWS:     false,
+	})
+
+	if res.Cookie != nil {
+		http.SetCookie(w, res.Cookie)
+	}
+
+	switch res.Decision {
+	case DecisionAllow:
+		w.WriteHeader(http.StatusNoContent)
+	case DecisionChallenge:
+		setReasonHeaders(w, res.Reasons, res.Score)
+		http.Error(w, "challenge", http.StatusUnauthorized)
+	case DecisionBlock, DecisionInvalid:
+		setReasonHeaders(w, res.Reasons, res.Score)
+		http.Error(w, "blocked", http.StatusForbidden)
+	default:
+		setReasonHeaders(w, res.Reasons, res.Score)
+		http.Error(w, "blocked", http.StatusForbidden)
+	}
+}
+
+func (h *Handler) computeScoreWithSignals(in AuthzInput, canonicalIP string, hadInvalidToken bool, pre scoreSignals) (int, []string, scoreSignals) {
+	score := 0
+	reasons := make([]string, 0, 8)
+	signals := pre
+
+	if pre.intelBoost > 0 {
+		score += pre.intelBoost
+		reasons = append(reasons, "threat_intel_ip")
+	}
+
+	// Path base risk matched strictly against CanonicalPath (no query pollution or escaped bypass).
 	for _, pr := range h.Cfg.Policy.Paths {
-		if pr.Base > 0 && pr.Re.MatchString(uri) {
+		if pr.Base > 0 && pr.Re.MatchString(in.CanonicalPath) {
 			signals.pathBaseRisk = pr.Base
 			score += pr.Base
 			reasons = append(reasons, "path_base")
 			break
 		}
 	}
-	// Mutating methods
-	switch method {
+
+	switch in.Method {
 	case "POST", "PUT", "PATCH", "DELETE":
 		score += 15
 		reasons = append(reasons, "mutating_method")
 	}
-	// WS hint
-	if wsUpgrade {
+	if in.WSUpgrade {
 		score += 10
 		reasons = append(reasons, "ws_upgrade")
 	}
-	// UA & language (use pre-lowercased UA for efficiency)
-	uaLower := strings.ToLower(ua)
-	if ua == "" {
+
+	uaLower := strings.ToLower(in.UserAgent)
+	if in.UserAgent == "" {
 		score += 15
 		reasons = append(reasons, "ua_missing")
 	} else if looksHeadless(uaLower) {
 		score += 15
 		reasons = append(reasons, "ua_headless")
 	}
-	if !hasLang {
+	if !in.HasLang {
 		score += 10
 		reasons = append(reasons, "al_missing")
 	}
-	// Invalid/expired token presented
 	if hadInvalidToken {
 		score += 10
 		reasons = append(reasons, "clearance_invalid")
 	}
-	// IP RPS
-	if clientIP != "" && h.Cfg.Policy.IPRPSThreshold > 0 {
-		rps := h.IPRPS.Add("ip:" + clientIP)
-		signals.ipRPS = rps
-		if rps > float64(h.Cfg.Policy.IPRPSThreshold) {
-			over := int(2 * (rps - float64(h.Cfg.Policy.IPRPSThreshold)))
+
+	// Reuse pre-recorded IP RPS without double-counting.
+	if canonicalIP != "" && h.Cfg.Policy.IPRPSThreshold > 0 {
+		if pre.ipRPS > float64(h.Cfg.Policy.IPRPSThreshold) {
+			over := int(2 * (pre.ipRPS - float64(h.Cfg.Policy.IPRPSThreshold)))
 			if over > 30 {
 				over = 30
 			}
@@ -365,9 +536,15 @@ func (h *Handler) computeScoreWithSignals(method, uri, clientIP string, wsUpgrad
 			}
 		}
 	}
-	// Token RPS bucket for invalids (coarse)
+
+	// Partition invalid-token RPS by validated client IP to prevent cross-client pollution.
 	if hadInvalidToken && h.Cfg.Policy.TokenRPSThreshold > 0 {
-		rps := h.TokenRPS.Add("tok:invalid")
+		tokRPSKey := "tokinv:unknown"
+		if canonicalIP != "" {
+			tokRPSKey = "tokinv:" + canonicalIP
+		}
+		rps := h.TokenRPS.Add(tokRPSKey)
+		metrics.RateLimiterEntries.WithLabelValues("token_rps").Set(float64(h.TokenRPS.Len()))
 		signals.tokRPS = rps
 		if rps > float64(h.Cfg.Policy.TokenRPSThreshold) {
 			over := int(2 * (rps - float64(h.Cfg.Policy.TokenRPSThreshold)))
@@ -399,96 +576,38 @@ func looksHeadless(ua string) bool {
 
 // ---- WS concurrency helpers ----
 
-// WSLeaseHeader carries internal lease metadata between authz and proxy handlers.
-const WSLeaseHeader = "X-FastGate-WS-Lease"
-
 // WSLease represents resources reserved for a WebSocket connection.
 type WSLease struct {
 	IPKey    string
 	TokenKey string
 }
 
-func (l WSLease) headerValue() string {
-	parts := make([]string, 0, 2)
-	if l.IPKey != "" {
-		parts = append(parts, "ip="+l.IPKey)
-	}
-	if l.TokenKey != "" {
-		parts = append(parts, "tok="+l.TokenKey)
-	}
-	return strings.Join(parts, ",")
-}
-
-// ParseWSLeaseHeader parses a serialized lease header into a WSLease.
-func ParseWSLeaseHeader(val string) *WSLease {
-	if val == "" {
-		return nil
-	}
-	lease := &WSLease{}
-	for _, part := range strings.Split(val, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		switch kv[0] {
-		case "ip":
-			lease.IPKey = kv[1]
-		case "tok":
-			lease.TokenKey = kv[1]
-		}
-	}
-	if lease.IPKey == "" && lease.TokenKey == "" {
-		return nil
-	}
-	return lease
-}
-
-func (h *Handler) tryAcquireWS(clientIP, rawTok string) (ok bool, ipAcq bool, tokAcq bool, reason string) {
-	// Per-IP cap
+// tryAcquireWS is the single owner for WS slot acquisition and rollback.
+// On denial it rolls back any partial IP reservation internally and returns (nil, reason).
+func (h *Handler) tryAcquireWS(clientIP, tokKey string) (*WSLease, string) {
+	var lease WSLease
 	if limit := h.Cfg.Policy.WSConcurrency.PerIP; limit > 0 && clientIP != "" {
 		ipKey := h.wsIPKey(clientIP)
-		if acquired, cur := h.WSConcIP.Acquire(ipKey, limit); !acquired {
-			return false, false, false, "ws_concurrency_ip"
-		} else {
-			_ = cur
-			ipAcq = true
+		if acquired, _ := h.WSConcIP.Acquire(ipKey, limit); !acquired {
+			return nil, "ws_concurrency_ip"
 		}
+		lease.IPKey = ipKey
 	}
-	// Per-token cap (only if we have a valid token)
-	if rawTok != "" {
+	if tokKey != "" {
 		if limit := h.Cfg.Policy.WSConcurrency.PerToken; limit > 0 {
-			tokKey := h.wsTokKey(rawTok)
-			if acquired, cur := h.WSConcTok.Acquire(tokKey, limit); !acquired {
-				// release IP if we took it
-				if ipAcq {
-					h.WSConcIP.Release(h.wsIPKey(clientIP))
+			if acquired, _ := h.WSConcTok.Acquire(tokKey, limit); !acquired {
+				if lease.IPKey != "" {
+					h.WSConcIP.Release(lease.IPKey)
 				}
-				return false, ipAcq, false, "ws_concurrency_token"
-			} else {
-				_ = cur
-				tokAcq = true
+				return nil, "ws_concurrency_token"
 			}
+			lease.TokenKey = tokKey
 		}
-	}
-	return true, ipAcq, tokAcq, ""
-}
-
-func (h *Handler) setWSLeaseHeader(w http.ResponseWriter, ipAcq bool, clientIP string, tokAcq bool, rawTok string) {
-	lease := WSLease{}
-	if ipAcq && clientIP != "" {
-		lease.IPKey = h.wsIPKey(clientIP)
-	}
-	if tokAcq && rawTok != "" {
-		lease.TokenKey = h.wsTokKey(rawTok)
 	}
 	if lease.IPKey == "" && lease.TokenKey == "" {
-		return
+		return nil, ""
 	}
-	w.Header().Set(WSLeaseHeader, lease.headerValue())
+	return &lease, ""
 }
 
 // ReleaseWSLease releases any acquired WebSocket concurrency slots.
@@ -504,23 +623,21 @@ func (h *Handler) ReleaseWSLease(lease *WSLease) {
 	}
 }
 
-// Shutdown gracefully shuts down the authz handler.
-// WebSocket leases are now released by the proxy when connections close, so no timer cleanup is required.
-func (h *Handler) Shutdown() {}
-
 func (h *Handler) wsIPKey(ip string) string { return "ip:" + ip }
-func (h *Handler) wsTokKey(tok string) string {
-	return wsTokKey(tok)
+
+func (h *Handler) wsSessionKey(claims *token.ClearanceClaims, rawTok string) string {
+	if claims != nil && claims.ID != "" {
+		return "jti:" + claims.ID
+	}
+	return wsTokKey(rawTok)
 }
 
-// WSTokenKeyForTest exposes the internal token key derivation for tests.
+// WSTokenKeyForTest exposes the internal fallback token key derivation for tests.
 func WSTokenKeyForTest(rawTok string) string {
 	return wsTokKey(rawTok)
 }
 
 func wsTokKey(tok string) string {
-	// Use a short, deterministic hash instead of the full JWT as the map key.
-	// Pool hash objects to reduce allocations
 	h64 := hashPool.Get().(hash.Hash64)
 	defer hashPool.Put(h64)
 	h64.Reset()
@@ -528,9 +645,8 @@ func wsTokKey(tok string) string {
 	_, _ = h64.Write([]byte(tok))
 	sum := h64.Sum64()
 
-	// compact hex without fmt to avoid allocs
 	const hexdigits = "0123456789abcdef"
-	var buf [20]byte // "tok:" + 16 hex chars
+	var buf [20]byte
 	copy(buf[:], "tok:")
 	for i := 0; i < 16; i += 2 {
 		shift := uint((7 - i/2) * 8)
@@ -541,7 +657,7 @@ func wsTokKey(tok string) string {
 	return string(buf[:])
 }
 
-// ---- Response/headers & cookie helpers ----
+// ---- Response headers & bounded threat-intel publishing ----
 
 func setReasonHeaders(w http.ResponseWriter, reasons []string, score int) {
 	if len(reasons) == 0 {
@@ -552,35 +668,106 @@ func setReasonHeaders(w http.ResponseWriter, reasons []string, score int) {
 	w.Header().Set("X-FastGate-Score", strconv.Itoa(score))
 }
 
-// publishThreat publishes a blocked IP to the threat intelligence feed
-func (h *Handler) publishThreat(ip string, score int, reasons []string) {
-	// Panic recovery for goroutine safety
+func (h *Handler) enqueueThreatPublish(rawIP string, score int, reasons []string) {
+	indType, canonicalIP, ok := intel.ClassifyIP(rawIP)
+	if !ok {
+		return
+	}
+
+	conf := min(score, 100)
+	if conf < 0 {
+		conf = 0
+	}
+	wantLocal := h.IntelStore != nil
+	wantFeed := h.TAXIIServer != nil && h.Cfg.ThreatIntel.AutoPublish.Enabled && conf >= h.Cfg.ThreatIntel.AutoPublish.MinConfidence
+	if !wantLocal && !wantFeed {
+		return
+	}
+
+	ttlHours := h.Cfg.ThreatIntel.AutoPublish.TTLHours
+	if ttlHours <= 0 {
+		ttlHours = 1
+	}
+
+	h.publishMu.Lock()
+	if h.publishQueued == nil {
+		h.publishQueued = make(map[string]struct{})
+	}
+	if _, exists := h.publishQueued[canonicalIP]; exists || len(h.publishQueue) >= maxPublishQueueSize {
+		h.publishMu.Unlock()
+		return
+	}
+	h.publishQueued[canonicalIP] = struct{}{}
+	h.publishQueue = append(h.publishQueue, threatPublishJob{
+		ip:          canonicalIP,
+		indType:     indType,
+		score:       conf,
+		reasons:     slices.Clone(reasons),
+		publishFeed: wantFeed,
+		ttl:         time.Duration(ttlHours) * time.Hour,
+	})
+	if !h.publishActive {
+		h.publishActive = true
+		go h.runThreatPublisher()
+	}
+	h.publishMu.Unlock()
+}
+
+func (h *Handler) runThreatPublisher() {
 	defer func() {
 		if r := recover(); r != nil {
-			// Log panic but don't crash the service
-			fmt.Fprintf(os.Stderr, "PANIC in publishThreat: %v\n", r)
+			fmt.Fprintf(os.Stderr, "PANIC in runThreatPublisher: %v\n", r)
+			h.publishMu.Lock()
+			if len(h.publishQueue) > 0 {
+				h.publishActive = true
+				go h.runThreatPublisher()
+			} else {
+				h.publishActive = false
+			}
+			h.publishMu.Unlock()
 		}
 	}()
 
+	for {
+		h.publishMu.Lock()
+		if len(h.publishQueue) == 0 {
+			h.publishActive = false
+			h.publishMu.Unlock()
+			return
+		}
+		job := h.publishQueue[0]
+		h.publishQueue[0] = threatPublishJob{}
+		h.publishQueue = h.publishQueue[1:]
+		if len(h.publishQueue) == 0 {
+			h.publishQueue = nil
+		}
+		delete(h.publishQueued, job.ip)
+		h.publishMu.Unlock()
+
+		h.publishThreat(job)
+	}
+}
+
+func (h *Handler) publishThreat(job threatPublishJob) {
+	now := time.Now()
 	ind := &intel.Indicator{
-		ID:          fmt.Sprintf("indicator--%d", time.Now().UnixNano()),
-		Type:        intel.IndicatorIPv4,
-		Value:       ip,
-		Confidence:  min(score, 100),
-		ValidFrom:   time.Now(),
-		ValidUntil:  time.Now().Add(1 * time.Hour), // Short TTL for IP blocks
+		ID:          fmt.Sprintf("indicator--%d", now.UnixNano()),
+		Type:        job.indType,
+		Value:       job.ip,
+		Confidence:  job.score,
+		ValidFrom:   now,
+		ValidUntil:  now.Add(job.ttl),
+		Modified:    now,
 		Labels:      []string{"malicious-activity", "ddos", "layer7"},
 		Source:      "fastgate",
-		Description: fmt.Sprintf("Blocked with score %d: %s", score, strings.Join(reasons, ", ")),
+		Description: fmt.Sprintf("Blocked with score %d: %s", job.score, strings.Join(job.reasons, ", ")),
 	}
 
-	// Add to local store
-	h.IntelStore.Add(ind)
-
-	// Publish to TAXII server for peers to consume
-	if err := h.TAXIIServer.PublishIndicator(ind); err != nil {
-		// Log but don't fail the request
-		_ = err
+	if h.IntelStore != nil {
+		h.IntelStore.Add(ind)
+	}
+	if job.publishFeed && h.TAXIIServer != nil {
+		_ = h.TAXIIServer.PublishIndicator(ind)
 	}
 }
 

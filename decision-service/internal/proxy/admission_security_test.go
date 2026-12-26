@@ -14,19 +14,20 @@ import (
 func TestIntegratedAdmissionProxyTrust(t *testing.T) {
 	_, trusted, _ := net.ParseCIDR("10.0.0.0/8")
 	for _, tc := range []struct {
-		name, peer, firstIP, nextIP, want string
-		trust                             bool
-		first, next                       http.Header
+		name, peer, firstIP, nextIP string
+		want                        authz.Decision
+		trust                       bool
+		first, next                 http.Header
 	}{
-		{name: "direct XFF", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: "challenge", next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
-		{name: "direct real IP", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: "challenge", next: http.Header{"X-Real-Ip": {"203.0.113.99"}}},
-		{name: "direct client IP", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: "challenge", next: http.Header{"X-Client-Ip": {"203.0.113.99"}}},
-		{name: "untrusted peer", peer: "192.0.2.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: "challenge", next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
-		{name: "trusted chain forged prefix", peer: "10.0.0.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: "challenge", first: http.Header{"X-Forwarded-For": {"192.0.2.1, 10.0.0.2"}}, next: http.Header{"X-Forwarded-For": {"203.0.113.99, 192.0.2.1", "10.0.0.2"}}},
-		{name: "trusted distinct clients", peer: "10.0.0.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.2", want: "allow", first: http.Header{"X-Forwarded-For": {"192.0.2.1, 10.0.0.2"}}, next: http.Header{"X-Forwarded-For": {"192.0.2.2, 10.0.0.2"}}},
-		{name: "malformed trusted chain", peer: "10.0.0.1:1234", trust: true, firstIP: "10.0.0.1", nextIP: "10.0.0.1", want: "challenge", next: http.Header{"X-Forwarded-For": {"203.0.113.99, garbage"}, "X-Real-Ip": {"203.0.113.98"}}},
-		{name: "IPv6 peer", peer: "[2001:db8::1]:1234", firstIP: "2001:db8::1", nextIP: "2001:db8::1", want: "challenge", next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
-		{name: "invalid peer clears forged identity", peer: "invalid", want: "allow", next: http.Header{"X-Client-Ip": {"203.0.113.99"}, "X-Forwarded-For": {"203.0.113.98"}}},
+		{name: "direct XFF", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: authz.DecisionChallenge, next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
+		{name: "direct real IP", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: authz.DecisionChallenge, next: http.Header{"X-Real-Ip": {"203.0.113.99"}}},
+		{name: "direct client IP", peer: "192.0.2.1:1234", firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: authz.DecisionChallenge, next: http.Header{"X-Client-Ip": {"203.0.113.99"}}},
+		{name: "untrusted peer", peer: "192.0.2.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: authz.DecisionChallenge, next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
+		{name: "trusted chain forged prefix", peer: "10.0.0.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.1", want: authz.DecisionChallenge, first: http.Header{"X-Forwarded-For": {"192.0.2.1, 10.0.0.2"}}, next: http.Header{"X-Forwarded-For": {"203.0.113.99, 192.0.2.1", "10.0.0.2"}}},
+		{name: "trusted distinct clients", peer: "10.0.0.1:1234", trust: true, firstIP: "192.0.2.1", nextIP: "192.0.2.2", want: authz.DecisionAllow, first: http.Header{"X-Forwarded-For": {"192.0.2.1, 10.0.0.2"}}, next: http.Header{"X-Forwarded-For": {"192.0.2.2, 10.0.0.2"}}},
+		{name: "malformed trusted chain", peer: "10.0.0.1:1234", trust: true, firstIP: "10.0.0.1", nextIP: "10.0.0.1", want: authz.DecisionChallenge, next: http.Header{"X-Forwarded-For": {"203.0.113.99, garbage"}, "X-Real-Ip": {"203.0.113.98"}}},
+		{name: "IPv6 peer", peer: "[2001:db8::1]:1234", firstIP: "2001:db8::1", nextIP: "2001:db8::1", want: authz.DecisionChallenge, next: http.Header{"X-Forwarded-For": {"203.0.113.99"}}},
+		{name: "invalid peer clears forged identity", peer: "invalid", want: authz.DecisionAllow, next: http.Header{"X-Client-Ip": {"203.0.113.99"}, "X-Forwarded-For": {"203.0.113.98"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := mockConfig()
@@ -38,23 +39,30 @@ func TestIntegratedAdmissionProxyTrust(t *testing.T) {
 				cfg.Server.TrustedProxyCIDRs = []*net.IPNet{trusted}
 			}
 			az := authz.NewHandler(cfg, mockKeyring(t))
-			defer az.Shutdown()
-			h, err := NewHandler(cfg, az)
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Exercise the production metadata middleware and real authz admission,
-			// retaining leases to model open sockets without opening any transport.
-			var decision, clientIP string
+			var decision authz.Decision
+			var clientIP string
 			handler := internalhttp.RequestIDMiddleware(zerolog.Nop(), cfg.Server.TrustedProxyCIDRs)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var lease string
-				decision, _, _, lease = h.checkAuthorization(r)
-				clientIP = r.Header.Get("X-Client-IP")
-				if parsed := authz.ParseWSLeaseHeader(lease); parsed != nil {
-					t.Cleanup(func() { az.ReleaseWSLease(parsed) })
+				canonicalPath, err := internalhttp.CanonicalizeRequestPath(r)
+				if err != nil {
+					t.Fatalf("CanonicalizeRequestPath: %v", err)
+				}
+				clientIP = internalhttp.ClientIPFromHeadersWithTrustedProxies(r, cfg.Server.TrustedProxyCIDRs)
+				res := az.Authorize(r.Context(), authz.AuthzInput{
+					Method:        r.Method,
+					CanonicalPath: canonicalPath,
+					RawURI:        r.URL.RequestURI(),
+					ClientIP:      clientIP,
+					WSUpgrade:     isWebSocketUpgrade(r),
+					UserAgent:     r.Header.Get("User-Agent"),
+					HasLang:       r.Header.Get("Accept-Language") != "",
+					AcquireWS:     true,
+				})
+				decision = res.Decision
+				if res.WSLease != nil {
+					t.Cleanup(func() { az.ReleaseWSLease(res.WSLease) })
 				}
 			}))
-			check := func(headers http.Header, want, wantIP string) {
+			check := func(headers http.Header, want authz.Decision, wantIP string) {
 				t.Helper()
 				r := httptest.NewRequest("GET", "/", nil)
 				r.RemoteAddr = tc.peer
@@ -65,12 +73,12 @@ func TestIntegratedAdmissionProxyTrust(t *testing.T) {
 				r.Header.Set("Connection", "Upgrade")
 				handler.ServeHTTP(httptest.NewRecorder(), r)
 				if decision != want || clientIP != wantIP {
-					t.Fatalf("decision=%s IP=%q; want %s %q", decision, clientIP, want, wantIP)
+					t.Fatalf("decision=%v IP=%q; want %v %q", decision, clientIP, want, wantIP)
 				}
 			}
-			check(tc.first, "allow", tc.firstIP)
+			check(tc.first, authz.DecisionAllow, tc.firstIP)
 			if tc.firstIP != "" {
-				check(tc.first, "challenge", tc.firstIP)
+				check(tc.first, authz.DecisionChallenge, tc.firstIP)
 			}
 			check(tc.next, tc.want, tc.nextIP)
 		})

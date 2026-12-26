@@ -51,3 +51,26 @@ func TestStoreTakeExpiredAndMissing(t *testing.T) {
 		t.Fatal("expired entry still occupies storage")
 	}
 }
+
+func TestStoreCloseIdempotentAndTailSweep(t *testing.T) {
+	s := NewStore(time.Minute)
+	s.Close()
+	s.Close()
+
+	oldID := s.Put(&webauthn.SessionData{Challenge: "old"}, []byte("user"), "/")
+	freshID := s.Put(&webauthn.SessionData{Challenge: "fresh"}, []byte("user"), "/")
+	s.mu.Lock()
+	s.data[oldID].Value.(*entry).expiresAt = time.Now().Add(-time.Second)
+	s.mu.Unlock()
+
+	s.cleanupExpired()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.data[oldID]; ok {
+		t.Error("expected expired tail entry to be swept")
+	}
+	if _, ok := s.data[freshID]; !ok {
+		t.Error("expected unexpired entry to remain")
+	}
+}

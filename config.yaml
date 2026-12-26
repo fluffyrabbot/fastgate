@@ -43,7 +43,6 @@ proxy:
 challenge:
   difficulty_bits: 12  # Low difficulty for development (use 16+ in production)
   ttl_sec: 60
-  max_retries: 3
   nonce_rps_limit: 5.0
   retry_after_sec: 2
 

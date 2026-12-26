@@ -18,6 +18,7 @@ import (
 
 	"fastgate/decision-service/internal/authz"
 	"fastgate/decision-service/internal/challenge"
+	"fastgate/decision-service/internal/circuitbreaker"
 	"fastgate/decision-service/internal/config"
 	"fastgate/decision-service/internal/httputil"
 	"fastgate/decision-service/internal/intel"
@@ -36,30 +37,46 @@ import (
 
 const (
 	maxJSONBytes = 4 * 1024 // 4KB body cap for challenge/nonce + challenge/complete endpoints
+	challengeCSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 
 // System uptime tracking
 var startTime = time.Now()
 
+type publicHandlerOpts struct {
+	cfg             *config.Config
+	chIssuer        *challenge.StatelessIssuer
+	chNonceRPS      *rate.SlidingRPS
+	kr              *token.Keyring
+	authzHandler    *authz.Handler
+	webauthnHandler *webauthn.Handler
+	taxiiServer     *intel.TAXIIServer
+	intelStore      *intel.Store
+	pollers         []*intel.Poller
+	proxyHandler    *proxy.Handler
+	challengeAssets http.Handler
+	authzListen     string
+}
+
 func main() {
-	// CLI flag support for config path
 	configFlag := flag.String("config", "", "path to config file (overrides FASTGATE_CONFIG env var)")
 	operatorListen := flag.String("operator-listen", "", "optional loopback-only operator listener, e.g. 127.0.0.1:9091")
+	authzListen := flag.String("authz-listen", "", "optional internal-only /v1/authz listener for NGINX mode, e.g. 127.0.0.1:8081")
 	flag.Parse()
 	if err := validateOperatorListen(*operatorListen); err != nil {
 		log.Fatal().Err(err).Msg("invalid operator listener")
 	}
+	if err := validateAuthzListen(*authzListen); err != nil {
+		log.Fatal().Err(err).Msg("invalid authz listener")
+	}
 
-	// Determine config path: CLI flag > env var > default
 	cfgPath := *configFlag
 	if cfgPath == "" {
 		cfgPath = os.Getenv("FASTGATE_CONFIG")
 	}
 	if cfgPath == "" {
-		// Try config.yaml first, fall back to config.example.yaml
 		cfgPath = "./config.yaml"
 		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-			// Can't use log yet, it's not configured
 			cfgPath = "./config.example.yaml"
 		}
 	}
@@ -71,17 +88,14 @@ func main() {
 		log.Fatal().Err(err).Msg("invalid config")
 	}
 
-	// Setup structured logging
 	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
 	if cfg.Logging.Level == "debug" {
 		zerolog.SetGlobalLevel(zerolog.DebugLevel)
 		log.Logger = log.Logger.Output(zerolog.ConsoleWriter{Out: os.Stdout})
 	} else {
 		zerolog.SetGlobalLevel(zerolog.InfoLevel)
-		// JSON logging for production
 	}
 
-	// Startup configuration summary
 	log.Info().Msg("=== FastGate Configuration Summary ===")
 	log.Info().
 		Str("config_path", cfgPath).
@@ -115,13 +129,13 @@ func main() {
 	}
 	authzHandler := authz.NewHandler(cfg, kr)
 
-	// Stateless Challenge Issuer (replaces stateful store)
-	// Use Cluster SecretKey if available, otherwise generate ephemeral random key
 	issuerSecret := cfg.Cluster.SecretKey
 	if issuerSecret == "" {
 		log.Warn().Msg("cluster.secret_key not set; generating ephemeral secret for challenge signing (will not survive restart)")
 		rnd := make([]byte, 32)
-		rand.Read(rnd)
+		if _, err := rand.Read(rnd); err != nil {
+			log.Fatal().Err(err).Msg("failed to generate ephemeral challenge secret")
+		}
 		issuerSecret = base64.RawURLEncoding.EncodeToString(rnd)
 	}
 	chIssuer, err := challenge.NewIssuer(issuerSecret)
@@ -129,10 +143,8 @@ func main() {
 		log.Fatal().Err(err).Msg("failed to create challenge issuer")
 	}
 
-	// Per-IP guard for challenge/nonce issuance.
 	chNonceRPS := rate.NewSlidingRPS(10)
 
-	// WebAuthn handler (if enabled)
 	var webauthnHandler *webauthn.Handler
 	if cfg.WebAuthn.Enabled {
 		wh, err := webauthn.NewHandler(cfg, kr, chNonceRPS)
@@ -146,25 +158,32 @@ func main() {
 			Msg("WebAuthn enabled")
 	}
 
-	// Threat Intelligence (if enabled)
 	var intelStore *intel.Store
 	var taxiiServer *intel.TAXIIServer
 	var pollers []*intel.Poller
 	if cfg.ThreatIntel.Enabled {
 		intelStore = intel.NewStore(cfg.ThreatIntel.CacheCapacity)
 
-		// Start TAXII server (publish)
 		taxiiServer = intel.NewTAXIIServer()
 		taxiiServer.RegisterCollection("fastgate", "FastGate Indicators", "L7 attack indicators")
+		taxiiServer.SetAuth(
+			cfg.ThreatIntel.ServerAuth.Username,
+			cfg.ThreatIntel.ServerAuth.Password,
+			cfg.ThreatIntel.ServerAuth.BearerToken,
+		)
+		hasBasic := cfg.ThreatIntel.ServerAuth.Username != "" && cfg.ThreatIntel.ServerAuth.Password != ""
+		hasBearer := cfg.ThreatIntel.ServerAuth.BearerToken != ""
+		if !hasBasic && !hasBearer {
+			log.Warn().Msg("threat_intel.server_auth is unconfigured; TAXII endpoints will fail closed with 403")
+		}
 
-		// Start TAXII clients (subscribe to peers)
 		for _, peer := range cfg.ThreatIntel.Peers {
-			client := intel.NewTAXIIClient(peer.URL, peer.Username, peer.Password)
+			client := intel.NewTAXIIClientWithDialGuard(peer.URL, peer.Username, peer.Password, cfg.Modes.Enforce)
 			pollInterval := time.Duration(peer.PollIntervalSec) * time.Second
 			if pollInterval <= 0 {
 				pollInterval = 30 * time.Second
 			}
-			poller := intel.NewPoller(client, intelStore, peer.CollectionID, pollInterval)
+			poller := intel.NewPollerWithName(peer.Name, client, intelStore, peer.CollectionID, pollInterval)
 			pollers = append(pollers, poller)
 			go poller.Start()
 			log.Info().
@@ -173,7 +192,6 @@ func main() {
 				Msg("threat intel poller started")
 		}
 
-		// Inject into authz handler
 		authzHandler.IntelStore = intelStore
 		authzHandler.TAXIIServer = taxiiServer
 
@@ -183,44 +201,44 @@ func main() {
 			Msg("threat intel enabled")
 	}
 
-	// Check if we're using integrated proxy mode
-	var handler http.Handler
-	var proxyHandler *proxy.Handler // Store reference for shutdown
-	if cfg.Proxy.Enabled && cfg.Proxy.Mode == "integrated" {
-		// Integrated proxy mode: all requests go through proxy handler
+	var proxyHandler *proxy.Handler
+	var challengeAssets http.Handler
+	integrated := cfg.Proxy.Enabled && cfg.Proxy.Mode == "integrated"
+	if integrated {
 		log.Info().Msg("starting in integrated proxy mode")
 
-		// Determine challenge page directory
 		challengePageDir := os.Getenv("CHALLENGE_PAGE_DIR")
 		if challengePageDir == "" {
 			challengePageDir = "./challenge-page"
 		}
-
-		// Validate assets where they are served, before starting the listener.
-		challengeFS, err := newChallengeAssets(challengePageDir)
+		challengeAssets, err = newChallengeAssets(challengePageDir)
 		if err != nil {
 			log.Fatal().Err(err).Msg("failed to create challenge asset handler")
 		}
 
-		// Create integrated proxy handler
 		ph, err := proxy.NewHandler(cfg, authzHandler)
 		if err != nil {
 			log.Fatal().Err(err).Msg("failed to create proxy handler")
 		}
 		proxyHandler = ph
 
-		// Log proxy routing configuration
 		log.Info().Msg("proxy routing configuration:")
 		if cfg.Proxy.Origin != "" {
 			log.Info().Str("origin", cfg.Proxy.Origin).Msg("  mode: single-origin")
 		} else {
 			log.Info().Int("route_count", len(cfg.Proxy.Routes)).Msg("  mode: multi-origin")
 			for i, route := range cfg.Proxy.Routes {
+				ev := log.Info().Int("index", i+1).Str("origin", route.Origin)
 				if route.Host != "" {
-					log.Info().Int("index", i+1).Str("host", route.Host).Str("origin", route.Origin).Msg("    route")
-				} else if route.Path != "" {
-					log.Info().Int("index", i+1).Str("path", route.Path).Str("origin", route.Origin).Msg("    route")
+					ev = ev.Str("host", route.Host)
 				}
+				if route.Path != "" {
+					ev = ev.Str("path", route.Path)
+				}
+				if route.Audience != "" {
+					ev = ev.Str("audience", route.Audience)
+				}
+				ev.Msg("    route")
 			}
 		}
 		log.Info().
@@ -231,112 +249,25 @@ func main() {
 			Int("proxy_timeout_ms", cfg.Proxy.TimeoutMs).
 			Int("idle_timeout_ms", cfg.Proxy.IdleTimeoutMs).
 			Msg("  timeouts")
-
-		// Create mux for API endpoints and proxy
-		mux := http.NewServeMux()
-
-		// Serve challenge page assets directly, bypassing authz
-		mux.Handle(cfg.Proxy.ChallengePath+"/", http.StripPrefix(cfg.Proxy.ChallengePath, challengeFS))
-
-		// Challenge endpoints (for PoW and WebAuthn challenges)
-		mux.Handle("/v1/challenge/nonce", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleChallengeNonce(w, r, cfg, chIssuer, chNonceRPS)
-		}))
-		mux.Handle("/v1/challenge/complete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleChallengeComplete(w, r, cfg, chIssuer, kr)
-		}))
-
-		// WebAuthn endpoints (if enabled)
-		if webauthnHandler != nil {
-			mux.Handle("/v1/challenge/webauthn", http.HandlerFunc(webauthnHandler.BeginRegistration))
-			mux.Handle("/v1/challenge/complete/webauthn", http.HandlerFunc(webauthnHandler.FinishRegistration))
-		}
-
-		// TAXII endpoints (if threat intel enabled)
-		if taxiiServer != nil {
-			mux.Handle("/taxii2/collections/", http.HandlerFunc(taxiiServer.HandleCollections))
-			mux.Handle("/taxii2/collections/fastgate/objects/", http.HandlerFunc(taxiiServer.HandleObjects))
-		}
-
-		// Health & metrics endpoints
-		mux.Handle("/healthz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleLiveness(w, r)
-		}))
-		mux.Handle("/readyz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleReadiness(w, r, proxyHandler, intelStore, webauthnHandler, cfg)
-		}))
-		metrics.MustRegister()
-		denyPublicOperatorEndpoints(mux)
-
-		// Proxy handler for all other requests
-		mux.Handle("/", proxyHandler)
-
-		// Apply middleware chain: request ID (with trusted proxies) → common headers
-		handler = Chain(
-			httputil.RequestIDMiddleware(log.Logger, cfg.Server.TrustedProxyCIDRs),
-			withCommonHeaders,
-		)(mux)
 	} else {
-		// NGINX mode: traditional auth_request endpoint mode
 		log.Info().Msg("starting in NGINX mode (auth_request)")
-		mux := http.NewServeMux()
-
-		// /v1/authz — called via NGINX auth_request
-		mux.Handle("/v1/authz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Observe mode: always allow, but run handler to issue cookies/metrics
-			if !cfg.Modes.Enforce {
-				rr := newResponseRecorder()
-				authzHandler.ServeHTTP(rr, r)
-				if sc := rr.Header().Get("Set-Cookie"); sc != "" {
-					w.Header().Set("Set-Cookie", sc)
-				}
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			authzHandler.ServeHTTP(w, r)
-		}))
-
-		// /v1/challenge/nonce — issue PoW nonce
-		mux.Handle("/v1/challenge/nonce", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleChallengeNonce(w, r, cfg, chIssuer, chNonceRPS)
-		}))
-
-		// /v1/challenge/complete — validate PoW, mint clearance, redirect
-		mux.Handle("/v1/challenge/complete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleChallengeComplete(w, r, cfg, chIssuer, kr)
-		}))
-
-		// WebAuthn endpoints (if enabled)
-		if webauthnHandler != nil {
-			mux.Handle("/v1/challenge/webauthn", http.HandlerFunc(webauthnHandler.BeginRegistration))
-			mux.Handle("/v1/challenge/complete/webauthn", http.HandlerFunc(webauthnHandler.FinishRegistration))
-			log.Info().Msg("WebAuthn endpoints registered")
-		}
-		// TAXII endpoints (if threat intel enabled)
-		if taxiiServer != nil {
-			mux.Handle("/taxii2/collections/", http.HandlerFunc(taxiiServer.HandleCollections))
-			mux.Handle("/taxii2/collections/fastgate/objects/", http.HandlerFunc(taxiiServer.HandleObjects))
-			log.Info().Msg("TAXII endpoints registered")
-		}
-
-		// health & metrics
-		mux.Handle("/healthz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleLiveness(w, r)
-		}))
-		mux.Handle("/readyz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handleReadiness(w, r, nil, intelStore, webauthnHandler, cfg)
-		}))
-		metrics.MustRegister()
-		denyPublicOperatorEndpoints(mux)
-
-		// Apply middleware chain: request ID (with trusted proxies) → common headers
-		handler = Chain(
-			httputil.RequestIDMiddleware(log.Logger, cfg.Server.TrustedProxyCIDRs),
-			withCommonHeaders,
-		)(mux)
 	}
 
-	// Log feature state summary
+	handler := buildPublicHandler(publicHandlerOpts{
+		cfg:             cfg,
+		chIssuer:        chIssuer,
+		chNonceRPS:      chNonceRPS,
+		kr:              kr,
+		authzHandler:    authzHandler,
+		webauthnHandler: webauthnHandler,
+		taxiiServer:     taxiiServer,
+		intelStore:      intelStore,
+		pollers:         pollers,
+		proxyHandler:    proxyHandler,
+		challengeAssets: challengeAssets,
+		authzListen:     *authzListen,
+	})
+
 	log.Info().
 		Bool("enforce", cfg.Modes.Enforce).
 		Bool("fail_open", cfg.Modes.FailOpen).
@@ -354,13 +285,34 @@ func main() {
 		IdleTimeout:       90 * time.Second,
 	}
 
-	// Graceful shutdown setup
-	serverErrors := make(chan error, 2)
+	serverErrors := make(chan error, 3)
 	var operatorServer *http.Server
 	if *operatorListen != "" {
-		operatorServer = &http.Server{Addr: *operatorListen, Handler: operatorHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+		operatorServer = &http.Server{
+			Addr:              *operatorListen,
+			Handler:           operatorHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
 		go func() { serverErrors <- operatorServer.ListenAndServe() }()
 	}
+
+	var authzServer *http.Server
+	if !integrated && *authzListen != "" {
+		authzServer = &http.Server{
+			Addr:              *authzListen,
+			Handler:           buildAuthzHandler(cfg, authzHandler),
+			ReadHeaderTimeout: time.Duration(cfg.Server.ReadTimeoutMs) * time.Millisecond,
+			WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMs) * time.Millisecond,
+			IdleTimeout:       90 * time.Second,
+		}
+		go func() {
+			log.Info().Str("authz_listen", *authzListen).Msg("FastGate internal /v1/authz listener started")
+			serverErrors <- authzServer.ListenAndServe()
+		}()
+	}
+
 	go func() {
 		log.Info().
 			Str("listen", cfg.Server.Listen).
@@ -379,7 +331,6 @@ func main() {
 		}
 	}()
 
-	// Signal handler for graceful shutdown
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 
@@ -389,74 +340,115 @@ func main() {
 	case sig := <-shutdown:
 		log.Info().Str("signal", sig.String()).Msg("received shutdown signal")
 
-		// Pre-shutdown delay: allow load balancers/K8s to remove pod from service
-		// This prevents new connections from being established during shutdown
 		preShutdownDelay := 5 * time.Second
-		log.Info().
-			Dur("delay", preShutdownDelay).
-			Msg("waiting for load balancers to drain traffic")
+		log.Info().Dur("delay", preShutdownDelay).Msg("waiting for load balancers to drain traffic")
 		time.Sleep(preShutdownDelay)
 
-		// Create shutdown context with 30s timeout for draining existing connections
 		shutdownTimeout := 30 * time.Second
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
-		log.Info().
-			Dur("timeout", shutdownTimeout).
-			Msg("beginning graceful shutdown with connection draining")
+		log.Info().Dur("timeout", shutdownTimeout).Msg("beginning graceful shutdown with connection draining")
 
-		// Stop background services first
-		log.Debug().Msg("stopping threat intel pollers")
 		for _, p := range pollers {
 			p.Stop()
 		}
-
-		// Close intel store
 		if intelStore != nil {
-			log.Debug().Msg("closing threat intel store")
 			intelStore.Close()
 		}
-
-		// Shutdown authz handler (stop WebSocket timers)
-		if authzHandler != nil {
-			log.Debug().Msg("shutting down authz handler")
-			authzHandler.Shutdown()
+		if webauthnHandler != nil {
+			webauthnHandler.Close()
 		}
-
-		// Shutdown proxy handler (closes idle connections)
 		if proxyHandler != nil {
-			log.Debug().Msg("shutting down proxy handler")
 			if err := proxyHandler.Shutdown(ctx); err != nil {
 				log.Error().Err(err).Msg("proxy shutdown error")
 			}
 		}
-
+		if authzServer != nil {
+			if err := authzServer.Shutdown(ctx); err != nil {
+				_ = authzServer.Close()
+			}
+		}
 		if operatorServer != nil {
 			if err := operatorServer.Shutdown(ctx); err != nil {
-				operatorServer.Close()
+				_ = operatorServer.Close()
 			}
 		}
 
-		// Gracefully shutdown HTTP server (waits for active connections to complete)
-		// This will block until all active requests complete or context timeout expires
 		log.Info().Msg("draining active HTTP connections")
 		if err := srv.Shutdown(ctx); err != nil {
 			log.Warn().Err(err).Msg("graceful shutdown timed out, forcing close")
-			srv.Close()
+			_ = srv.Close()
 		} else {
 			log.Info().Msg("all connections drained successfully")
 		}
 
-		log.Info().
-			Dur("total_shutdown_time", time.Since(startTime)).
-			Msg("shutdown complete")
+		log.Info().Dur("total_shutdown_time", time.Since(startTime)).Msg("shutdown complete")
 	}
 }
 
-// handleAdminStats aggregates metrics into a JSON summary for the admin dashboard
+func buildPublicHandler(opts publicHandlerOpts) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.Handle("/v1/challenge/nonce", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleChallengeNonce(w, r, opts.cfg, opts.chIssuer, opts.chNonceRPS)
+	}))
+	mux.Handle("/v1/challenge/complete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleChallengeComplete(w, r, opts.cfg, opts.chIssuer, opts.kr, opts.chNonceRPS)
+	}))
+
+	if opts.webauthnHandler != nil {
+		mux.Handle("/v1/challenge/webauthn", http.HandlerFunc(opts.webauthnHandler.BeginRegistration))
+		mux.Handle("/v1/challenge/complete/webauthn", http.HandlerFunc(opts.webauthnHandler.FinishRegistration))
+	}
+
+	if opts.taxiiServer != nil {
+		mux.Handle("/taxii2/collections/", http.HandlerFunc(opts.taxiiServer.HandleCollections))
+		mux.Handle("/taxii2/collections/fastgate/objects/", http.HandlerFunc(opts.taxiiServer.HandleObjects))
+	}
+
+	mux.Handle("/healthz", http.HandlerFunc(handleLiveness))
+	mux.Handle("/readyz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleReadiness(w, r, opts.proxyHandler, opts.intelStore, opts.pollers, opts.webauthnHandler, opts.cfg)
+	}))
+
+	metrics.MustRegister()
+	denyPublicOperatorEndpoints(mux)
+
+	challengePath := ""
+	if opts.cfg.Proxy.Enabled && opts.cfg.Proxy.Mode == "integrated" {
+		challengePath = opts.cfg.Proxy.ChallengePath
+		mux.Handle("/v1/authz", http.NotFoundHandler())
+		mux.Handle("/v1/authz/", http.NotFoundHandler())
+		if challengePath != "" && opts.challengeAssets != nil {
+			mux.Handle(challengePath+"/", http.StripPrefix(challengePath, opts.challengeAssets))
+		}
+		if opts.proxyHandler != nil {
+			mux.Handle("/", opts.proxyHandler)
+		}
+	} else {
+		if opts.authzListen != "" {
+			mux.Handle("/v1/authz", http.NotFoundHandler())
+			mux.Handle("/v1/authz/", http.NotFoundHandler())
+		} else if opts.authzHandler != nil {
+			opts.authzHandler.StrictAuthzPeer = true
+			mux.Handle("/v1/authz", opts.authzHandler)
+		}
+	}
+
+	return httputil.RequestIDMiddleware(log.Logger, opts.cfg.Server.TrustedProxyCIDRs)(
+		withCommonHeadersForPath(challengePath)(mux),
+	)
+}
+
+func buildAuthzHandler(cfg *config.Config, authzHandler *authz.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/v1/authz", authzHandler)
+	return httputil.RequestIDMiddleware(log.Logger, cfg.Server.TrustedProxyCIDRs)(withCommonHeaders(mux))
+}
+
+// handleAdminStats aggregates metrics into a JSON summary for the admin dashboard.
 func handleAdminStats(w http.ResponseWriter, r *http.Request) {
-	// Gather metrics from Prometheus registry
 	mfs, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "metrics_error"})
@@ -470,7 +462,6 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	stats["proxy"] = make(map[string]any)
 	stats["system"] = make(map[string]any)
 
-	// Helper to find a metric family by name
 	findMF := func(name string) *dto.MetricFamily {
 		for _, mf := range mfs {
 			if mf.GetName() == name {
@@ -480,7 +471,6 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
-	// 1. Decisions
 	if mf := findMF("fastgate_authz_decision_total"); mf != nil {
 		for _, m := range mf.Metric {
 			for _, label := range m.Label {
@@ -496,7 +486,6 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Challenges
 	if mf := findMF("fastgate_challenge_started_total"); mf != nil {
 		if len(mf.Metric) > 0 {
 			stats["challenges"]["started"] = mf.Metric[0].Counter.GetValue()
@@ -508,7 +497,6 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. WebAuthn
 	if mf := findMF("fastgate_webauthn_attestation_total"); mf != nil {
 		success := 0.0
 		failed := 0.0
@@ -530,16 +518,13 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	if mf := findMF("fastgate_rate_limit_hits_total"); mf != nil {
 		for _, m := range mf.Metric {
 			for _, label := range m.Label {
-				if label.GetName() == "endpoint" {
-					if label.GetValue() == "webauthn_begin" {
-						stats["webauthn"]["rate_limit_begin"] = m.Counter.GetValue()
-					}
+				if label.GetName() == "endpoint" && label.GetValue() == "webauthn_begin" {
+					stats["webauthn"]["rate_limit_begin"] = m.Counter.GetValue()
 				}
 			}
 		}
 	}
 
-	// 4. Proxy
 	if mf := findMF("fastgate_proxy_errors_total"); mf != nil {
 		totalErrors := 0.0
 		for _, m := range mf.Metric {
@@ -553,7 +538,6 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 5. System
 	if mf := findMF("go_goroutines"); mf != nil {
 		if len(mf.Metric) > 0 {
 			stats["system"]["goroutines"] = mf.Metric[0].Gauge.GetValue()
@@ -564,35 +548,26 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-// ---- Challenge Handler Functions (for integrated mode) ----
+func setBodyReadDeadline(w http.ResponseWriter, cfg *config.Config) {
+	readTimeout := 5 * time.Second
+	if cfg != nil && cfg.Server.ReadTimeoutMs > 0 {
+		readTimeout = time.Duration(cfg.Server.ReadTimeoutMs) * time.Millisecond
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+}
 
 func handleChallengeNonce(w http.ResponseWriter, r *http.Request, cfg *config.Config, chIssuer *challenge.StatelessIssuer, chNonceRPS *rate.SlidingRPS) {
-	// Get request ID and logger from context for distributed tracing
 	requestID := httputil.GetRequestID(r.Context())
 	logger := httputil.GetLogger(r.Context())
 
-	// Method & body caps
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 		return
 	}
-	// Limit request body size
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
-	defer r.Body.Close()
 
-	type Req struct {
-		ReturnURL string `json:"return_url"`
-	}
-	var req Req
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_json"})
-		return
-	}
-	retURL := sanitizeReturnURL(req.ReturnURL)
-
-	// Per-IP RPS guard
+	// SECURITY (FG-12): Rate-limit per IP BEFORE decoding the request body.
 	ip := clientIPFromHeaders(r)
-	if ip != "" {
+	if ip != "" && chNonceRPS != nil {
 		if rps := chNonceRPS.Add("nonce:" + ip); rps > cfg.Challenge.NonceRPSLimit {
 			logger.Warn().
 				Str("request_id", requestID).
@@ -606,13 +581,23 @@ func handleChallengeNonce(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		}
 	}
 
-	// Mint challenge with configured difficulty & retries
-	token, nonce, err := chIssuer.Issue(cfg.Challenge.DifficultyBits, time.Duration(cfg.Challenge.TTLSec)*time.Second, ip)
+	setBodyReadDeadline(w, cfg)
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
+	defer r.Body.Close()
+
+	type Req struct {
+		ReturnURL string `json:"return_url"`
+	}
+	var req Req
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_json"})
+		return
+	}
+	retURL := sanitizeReturnURL(req.ReturnURL)
+
+	tok, nonce, err := chIssuer.Issue(cfg.Challenge.DifficultyBits, time.Duration(cfg.Challenge.TTLSec)*time.Second, ip)
 	if err != nil {
-		logger.Error().
-			Str("request_id", requestID).
-			Err(err).
-			Msg("failed to issue challenge")
+		logger.Error().Str("request_id", requestID).Err(err).Msg("failed to issue challenge")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -625,7 +610,7 @@ func handleChallengeNonce(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		Msg("challenge nonce issued")
 
 	resp := map[string]any{
-		"challenge_id":    token, // Stateless: ID is the signed token
+		"challenge_id":    tok,
 		"nonce":           nonce,
 		"difficulty_bits": cfg.Challenge.DifficultyBits,
 		"expires_at":      time.Now().Add(time.Duration(cfg.Challenge.TTLSec) * time.Second).UTC().Format(time.RFC3339),
@@ -634,8 +619,7 @@ func handleChallengeNonce(w http.ResponseWriter, r *http.Request, cfg *config.Co
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config.Config, chIssuer *challenge.StatelessIssuer, kr *token.Keyring) {
-	// Get request ID and logger from context for distributed tracing
+func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config.Config, chIssuer *challenge.StatelessIssuer, kr *token.Keyring, chNonceRPS *rate.SlidingRPS) {
 	requestID := httputil.GetRequestID(r.Context())
 	logger := httputil.GetLogger(r.Context())
 
@@ -643,22 +627,40 @@ func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 		return
 	}
+
+	// SECURITY (FG-12): Rate-limit per IP and set read deadline BEFORE decoding body.
+	clientIP := clientIPFromHeaders(r)
+	if clientIP != "" && chNonceRPS != nil {
+		limit := cfg.Challenge.NonceRPSLimit * 2
+		if limit < 5.0 {
+			limit = 5.0
+		}
+		if rps := chNonceRPS.Add("complete:" + clientIP); rps > limit {
+			logger.Warn().
+				Str("request_id", requestID).
+				Str("client_ip", clientIP).
+				Float64("rps", rps).
+				Msg("challenge complete rate limit exceeded")
+			metrics.RateLimitHits.WithLabelValues("challenge_complete").Inc()
+			w.Header().Set("Retry-After", strconv.Itoa(cfg.Challenge.RetryAfterSec))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+			return
+		}
+	}
+
+	setBodyReadDeadline(w, cfg)
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBytes)
 	defer r.Body.Close()
 
 	type Req struct {
-		ChallengeID string         `json:"challenge_id"`
-		Nonce       string         `json:"nonce"`
-		Solution    uint32         `json:"solution"`
-		ReturnURL   string         `json:"return_url"`
-		UAHints     map[string]any `json:"ua_hints"`
+		ChallengeID string `json:"challenge_id"`
+		Nonce       string `json:"nonce"`
+		Solution    uint32 `json:"solution"`
+		ReturnURL   string `json:"return_url"`
 	}
 	var req Req
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		logger.Warn().
-			Str("request_id", requestID).
-			Err(err).
-			Msg("invalid JSON in challenge complete")
+		logger.Warn().Str("request_id", requestID).Err(err).Msg("invalid JSON in challenge complete")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_json"})
 		return
 	}
@@ -668,12 +670,9 @@ func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config
 	}
 
 	retURL := sanitizeReturnURL(req.ReturnURL)
-	clientIP := clientIPFromHeaders(r)
 
-	// Verify JWS token (stateless)
 	ok, reason, _ := chIssuer.Verify(req.ChallengeID, req.Solution, clientIP)
 	if !ok {
-		// Security event logging with full context
 		logger.Warn().
 			Str("request_id", requestID).
 			Str("reason", reason).
@@ -685,16 +684,24 @@ func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config
 		return
 	}
 
-	// Success — issue clearance cookie (tier is currently always "low";
-	// future mechanisms such as WebAuthn may produce differentiated tiers)
 	tier := "low"
-
-	tokenStr, err := kr.Sign(tier, cfg.CookieMaxAge())
+	mode := "enforce"
+	if !cfg.Modes.Enforce {
+		mode = "observe"
+	}
+	canonicalRet, err := httputil.CanonicalizePath(retURL)
 	if err != nil {
-		logger.Error().
-			Str("request_id", requestID).
-			Err(err).
-			Msg("failed to sign clearance token")
+		canonicalRet = "/"
+	}
+	audience := cfg.RouteAudience(r.Host, canonicalRet)
+
+	tokenStr, err := kr.SignWithOptions(tier, cfg.CookieMaxAge(), token.SignOptions{
+		Mode:        mode,
+		PolicyEpoch: cfg.EffectivePolicyEpoch(),
+		Audience:    audience,
+	})
+	if err != nil {
+		logger.Error().Str("request_id", requestID).Err(err).Msg("failed to sign clearance token")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -710,28 +717,18 @@ func handleChallengeComplete(w http.ResponseWriter, r *http.Request, cfg *config
 	if retURL == "" {
 		retURL = "/"
 	}
-	w.Header().Set("Location", retURL)
-	w.WriteHeader(http.StatusFound) // 302
-}
-
-// ---- Helpers ----
-
-// Middleware wraps an http.Handler and returns a new handler
-type Middleware func(http.Handler) http.Handler
-
-// Chain composes multiple middlewares into a single middleware
-// Middlewares are applied in the order they are provided:
-// Chain(mw1, mw2, mw3)(handler) => mw1(mw2(mw3(handler)))
-func Chain(middlewares ...Middleware) Middleware {
-	return func(final http.Handler) http.Handler {
-		for i := len(middlewares) - 1; i >= 0; i-- {
-			final = middlewares[i](final)
-		}
-		return final
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"redirect_url": retURL,
+		})
+		return
 	}
+	w.Header().Set("Location", retURL)
+	w.WriteHeader(http.StatusFound)
 }
 
-// newChallengeAssets owns both startup validation and static file serving.
+// newChallengeAssets validates the directory and serves assets with strict CSP (FG-01).
 func newChallengeAssets(directory string) (http.Handler, error) {
 	info, err := os.Stat(directory)
 	if err != nil {
@@ -740,7 +737,14 @@ func newChallengeAssets(directory string) (http.Handler, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("challenge page path is not a directory: %s", directory)
 	}
-	return http.FileServer(http.Dir(directory)), nil
+	fs := http.FileServer(http.Dir(directory))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", challengeCSP)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		fs.ServeHTTP(w, r)
+	}), nil
 }
 
 // Reserve these routes so the integrated origin catch-all cannot expose them.
@@ -749,8 +753,7 @@ func denyPublicOperatorEndpoints(mux *http.ServeMux) {
 	mux.Handle("/admin/stats", http.NotFoundHandler())
 }
 
-// validateOperatorListen requires a literal loopback address. No forwarded header
-// or visitor credential can grant operator access on the public listener.
+// validateOperatorListen requires a literal loopback address.
 func validateOperatorListen(addr string) error {
 	if addr == "" {
 		return nil
@@ -766,6 +769,16 @@ func validateOperatorListen(addr string) error {
 	return nil
 }
 
+func validateAuthzListen(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return err
+	}
+	return nil
+}
+
 func operatorHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -774,63 +787,58 @@ func operatorHandler() http.Handler {
 }
 
 func withCommonHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Security & cache headers
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-
-		// Only set HSTS if TLS is enabled
-		if r.TLS != nil {
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		}
-
-		// CSP for API endpoints (not proxied content)
-		if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/taxii2/") || strings.HasPrefix(r.URL.Path, "/metrics") {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; frame-ancestors 'none'")
-		}
-
-		next.ServeHTTP(w, r)
-	})
+	return withCommonHeadersForPath("")(next)
 }
 
-// Use httputil package for shared helpers
+func withCommonHeadersForPath(challengePath string) func(http.Handler) http.Handler {
+	cp := strings.TrimRight(challengePath, "/")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("X-XSS-Protection", "1; mode=block")
+
+			if r.TLS != nil {
+				w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			}
+
+			if cp != "" && (r.URL.Path == cp || strings.HasPrefix(r.URL.Path, cp+"/")) {
+				w.Header().Set("Content-Security-Policy", challengeCSP)
+			} else if strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/taxii2/") || strings.HasPrefix(r.URL.Path, "/metrics") {
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; frame-ancestors 'none'")
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 var (
 	writeJSON           = httputil.WriteJSON
 	sanitizeReturnURL   = httputil.SanitizeReturnURL
 	clientIPFromHeaders = httputil.ClientIPFromHeaders
 )
 
-// responseRecorder for observe mode in /v1/authz wrapper.
-type responseRecorder struct{ h http.Header }
-
-func newResponseRecorder() *responseRecorder            { return &responseRecorder{h: make(http.Header)} }
-func (r *responseRecorder) Header() http.Header         { return r.h }
-func (r *responseRecorder) Write(b []byte) (int, error) { return len(b), nil }
-func (r *responseRecorder) WriteHeader(statusCode int)  {}
-
-// handleLiveness is a simple liveness check for Kubernetes
-// Returns 200 if the process is alive and able to handle requests
 func handleLiveness(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{
+	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status": "ok",
 		"check":  "liveness",
 	})
 }
 
-// handleReadiness checks if the service is ready to serve traffic
-// Returns 503 if all circuit breakers are open (no healthy backends)
-func handleReadiness(w http.ResponseWriter, r *http.Request, ph *proxy.Handler, is *intel.Store, wh *webauthn.Handler, cfg *config.Config) {
+// handleReadiness reports gateway health without turning passive open origin
+// breakers into a Kubernetes endpoint-removal deadlock (FG-14).
+func handleReadiness(w http.ResponseWriter, r *http.Request, ph *proxy.Handler, is *intel.Store, pollers []*intel.Poller, wh *webauthn.Handler, cfg *config.Config) {
 	type ComponentHealth struct {
 		Status  string `json:"status"` // "ok" | "degraded" | "down"
 		Details string `json:"details,omitempty"`
 	}
 
 	type ReadinessStatus struct {
-		Status     string                     `json:"status"` // "ready" | "not_ready"
+		Status     string                     `json:"status"` // "ready" | "degraded"
 		Components map[string]ComponentHealth `json:"components"`
 		Uptime     float64                    `json:"uptime_seconds"`
 	}
@@ -841,71 +849,95 @@ func handleReadiness(w http.ResponseWriter, r *http.Request, ph *proxy.Handler, 
 		Uptime:     time.Since(startTime).Seconds(),
 	}
 
-	// Core components (always available)
 	status.Components["authz"] = ComponentHealth{Status: "ok"}
 	status.Components["challenge"] = ComponentHealth{Status: "ok"}
 
-	// Check threat intel store
 	if is != nil {
-		status.Components["threat_intel"] = ComponentHealth{Status: "ok"}
+		if len(pollers) == 0 {
+			status.Components["threat_intel"] = ComponentHealth{Status: "ok"}
+		} else {
+			var unhealthy []string
+			for _, p := range pollers {
+				st := p.Status()
+				if !st.Healthy {
+					label := st.PeerName
+					if st.LastError != "" {
+						label += " (" + st.LastError + ")"
+					}
+					unhealthy = append(unhealthy, label)
+				}
+			}
+			if len(unhealthy) > 0 {
+				status.Status = "degraded"
+				status.Components["threat_intel"] = ComponentHealth{
+					Status:  "degraded",
+					Details: fmt.Sprintf("unhealthy pollers: %s", strings.Join(unhealthy, ", ")),
+				}
+			} else {
+				status.Components["threat_intel"] = ComponentHealth{
+					Status:  "ok",
+					Details: fmt.Sprintf("%d poller(s) healthy", len(pollers)),
+				}
+			}
+		}
 	}
 
-	// Check WebAuthn handler
 	if wh != nil {
 		status.Components["webauthn"] = ComponentHealth{Status: "ok"}
 	}
 
-	// Check proxy handler and circuit breakers (integrated mode only)
 	if ph != nil && cfg.Proxy.CircuitBreaker.Enabled {
-		// Get all circuit breakers and check their state
 		allBreakers := ph.GetCircuitBreakers()
-
 		if len(allBreakers) == 0 {
-			// No backends registered yet - service is starting up, still ready
 			status.Components["proxy"] = ComponentHealth{
 				Status:  "ok",
 				Details: "no backends registered",
 			}
 		} else {
+			now := time.Now()
 			openCount := 0
+			readyToProbeCount := 0
 			halfOpenCount := 0
 			totalCount := len(allBreakers)
 
 			for backend, cb := range allBreakers {
 				cbState := cb.State()
 				switch cbState {
-				case 1: // StateOpen
+				case circuitbreaker.StateOpen:
 					openCount++
+					if cb.ReadyToProbe(now) {
+						readyToProbeCount++
+					}
 					log.Debug().
 						Str("backend", backend).
 						Str("state", cbState.String()).
+						Bool("ready_to_probe", cb.ReadyToProbe(now)).
 						Msg("circuit breaker open during readiness check")
-				case 2: // StateHalfOpen
+				case circuitbreaker.StateHalfOpen:
 					halfOpenCount++
 				}
 			}
 
-			// If ALL backends have open circuits, we're not ready
 			if openCount == totalCount {
-				status.Status = "not_ready"
-				status.Components["proxy"] = ComponentHealth{
-					Status:  "down",
-					Details: fmt.Sprintf("all %d backend(s) have open circuits", totalCount),
-				}
-			} else if openCount > 0 {
-				// Some backends down, but not all - degraded but still ready
+				// Stay HTTP 200 (degraded) so K8s keeps routing requests that drive half-open recovery.
+				status.Status = "degraded"
 				status.Components["proxy"] = ComponentHealth{
 					Status:  "degraded",
-					Details: fmt.Sprintf("%d/%d backends with open circuits", openCount, totalCount),
+					Details: fmt.Sprintf("all %d backend(s) have open circuits (%d ready to probe)", totalCount, readyToProbeCount),
+				}
+			} else if openCount > 0 {
+				status.Status = "degraded"
+				status.Components["proxy"] = ComponentHealth{
+					Status:  "degraded",
+					Details: fmt.Sprintf("%d/%d backends with open circuits (%d ready to probe)", openCount, totalCount, readyToProbeCount),
 				}
 			} else if halfOpenCount > 0 {
-				// Some backends recovering - degraded but ready
+				status.Status = "degraded"
 				status.Components["proxy"] = ComponentHealth{
 					Status:  "degraded",
 					Details: fmt.Sprintf("%d/%d backends in half-open state", halfOpenCount, totalCount),
 				}
 			} else {
-				// All backends healthy
 				status.Components["proxy"] = ComponentHealth{
 					Status:  "ok",
 					Details: fmt.Sprintf("%d backend(s) healthy", totalCount),
@@ -913,16 +945,10 @@ func handleReadiness(w http.ResponseWriter, r *http.Request, ph *proxy.Handler, 
 			}
 		}
 	} else if ph != nil {
-		// Proxy enabled but circuit breaker disabled
 		status.Components["proxy"] = ComponentHealth{Status: "ok"}
 	}
 
-	// Return appropriate HTTP status code
 	w.Header().Set("Content-Type", "application/json")
-	if status.Status == "not_ready" {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
-	json.NewEncoder(w).Encode(status)
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(status)
 }

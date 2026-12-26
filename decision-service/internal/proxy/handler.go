@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,11 +28,55 @@ import (
 const (
 	maxProxyCacheSize = 100             // Maximum number of cached reverse proxies
 	proxyCacheTTL     = 5 * time.Minute // TTL for cached proxies (DNS change handling)
+	proxyBufferSize   = 32 * 1024       // ReverseProxy copy buffer size
+	cbWarnThrottle    = 10 * time.Second
 )
 
 var (
 	sanitizeReturnURL = internalhttp.SanitizeReturnURL
 )
+
+type proxyContextKey int
+
+const (
+	forwardedMetaKey proxyContextKey = iota
+	proxyOutcomeKey
+)
+
+type forwardedMeta struct {
+	clientIP       string
+	externalScheme string
+	originalHost   string
+}
+
+type proxyOutcome struct {
+	origCtx        context.Context
+	errorHandled   bool
+	recordFailure  bool
+	clientCanceled bool
+}
+
+// BufferPool provides reusable 32 KiB byte slices for httputil.ReverseProxy.
+type BufferPool struct {
+	pool sync.Pool
+}
+
+// Get returns a 32 KiB slice for ReverseProxy body copying.
+func (p *BufferPool) Get() []byte {
+	if bp, ok := p.pool.Get().(*[]byte); ok && bp != nil && cap(*bp) == proxyBufferSize {
+		return (*bp)[:proxyBufferSize]
+	}
+	return make([]byte, proxyBufferSize)
+}
+
+// Put returns a slice to the pool if its capacity matches proxyBufferSize.
+func (p *BufferPool) Put(b []byte) {
+	if cap(b) != proxyBufferSize {
+		return
+	}
+	b = b[:proxyBufferSize]
+	p.pool.Put(&b)
+}
 
 // cachedProxy wraps a reverse proxy with metadata
 type cachedProxy struct {
@@ -42,9 +87,10 @@ type cachedProxy struct {
 }
 
 type compiledRoute struct {
-	host   string
-	path   *regexp.Regexp
-	origin string
+	host     string
+	path     *regexp.Regexp
+	origin   string
+	audience string
 }
 
 // Handler is an integrated reverse proxy that performs authorization checks inline
@@ -56,6 +102,9 @@ type Handler struct {
 	proxiesMu       sync.RWMutex
 	circuitBreakers *circuitbreaker.Manager
 	routes          []compiledRoute
+	bufferPool      BufferPool
+	cbLogMu         sync.Mutex
+	cbLastWarnAt    map[string]time.Time
 }
 
 // NewHandler creates a new integrated proxy handler
@@ -64,13 +113,11 @@ func NewHandler(cfg *config.Config, authzHandler *authz.Handler) (*Handler, erro
 		return nil, fmt.Errorf("proxy mode not enabled in config")
 	}
 
-	// Initialize circuit breaker manager
 	cbConfig := circuitbreaker.Config{
 		FailureThreshold:        cfg.Proxy.CircuitBreaker.FailureThreshold,
 		SuccessThreshold:        cfg.Proxy.CircuitBreaker.SuccessThreshold,
 		Timeout:                 time.Duration(cfg.Proxy.CircuitBreaker.TimeoutSec) * time.Second,
 		MinimumRequestThreshold: cfg.Proxy.CircuitBreaker.MinimumRequestThreshold,
-		SlidingWindowSize:       time.Duration(cfg.Proxy.CircuitBreaker.SlidingWindowSec) * time.Second,
 	}
 	circuitBreakers := circuitbreaker.NewManager(cbConfig)
 	routes := make([]compiledRoute, 0, len(cfg.Proxy.Routes))
@@ -83,7 +130,12 @@ func NewHandler(cfg *config.Config, authzHandler *authz.Handler) (*Handler, erro
 				return nil, fmt.Errorf("compile proxy route %d path %q: %w", index, route.Path, err)
 			}
 		}
-		routes = append(routes, compiledRoute{host: route.Host, path: path, origin: route.Origin})
+		routes = append(routes, compiledRoute{
+			host:     route.Host,
+			path:     path,
+			origin:   route.Origin,
+			audience: route.Audience,
+		})
 	}
 
 	h := &Handler{
@@ -93,175 +145,144 @@ func NewHandler(cfg *config.Config, authzHandler *authz.Handler) (*Handler, erro
 		proxiesLRU:      list.New(),
 		circuitBreakers: circuitBreakers,
 		routes:          routes,
+		cbLastWarnAt:    make(map[string]time.Time),
 	}
 
 	return h, nil
 }
 
-// ServeHTTP handles incoming requests with integrated authorization and proxying
+// ServeHTTP handles incoming requests with direct authorization and proxying.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	log.Debug().Str("path", r.URL.Path).Str("method", r.Method).Msg("Proxy handler received request")
+	canonicalPath, err := internalhttp.CanonicalizeRequestPath(r)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 
-	// Match route to get origin
-	origin := h.matchRoute(r)
+	isWS := isWebSocketUpgrade(r)
+	if headerHasToken(r.Header.Values("Upgrade"), "websocket") && !isWS {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	log.Debug().Str("path", canonicalPath).Str("method", r.Method).Msg("Proxy handler received request")
+
+	origin, audience := h.matchRoute(r, canonicalPath)
 	if origin == "" {
 		http.Error(w, "no route matched", http.StatusNotFound)
 		return
 	}
 
-	// Run authorization check inline
-	decision, statusCode, cookies, wsLeaseHeader := h.checkAuthorization(r)
-
-	// Propagate any cookies from authz (clearance cookies)
-	for _, cookie := range cookies {
-		http.SetCookie(w, cookie)
+	// Capture validated forwarding metadata before any header cleanup.
+	meta := forwardedMeta{
+		clientIP:       internalhttp.ClientIPFromHeadersWithTrustedProxies(r, h.cfg.Server.TrustedProxyCIDRs),
+		externalScheme: internalhttp.ExternalScheme(r, h.cfg.Server.TrustedProxyCIDRs),
+		originalHost:   r.Host,
 	}
 
-	// Handle decision
-	switch decision {
-	case "block":
-		metrics.AuthzDecision.WithLabelValues("block").Inc()
-		http.Error(w, "blocked", statusCode)
+	var rawTok string
+	if c, err := r.Cookie(h.cfg.Cookie.Name); err == nil {
+		rawTok = c.Value
+	}
+
+	res := h.authzHandler.Authorize(r.Context(), authz.AuthzInput{
+		Method:        r.Method,
+		CanonicalPath: canonicalPath,
+		RawURI:        r.URL.RequestURI(),
+		ClientIP:      meta.clientIP,
+		WSUpgrade:     isWS,
+		UserAgent:     r.Header.Get("User-Agent"),
+		HasLang:       r.Header.Get("Accept-Language") != "",
+		RawToken:      rawTok,
+		Audience:      audience,
+		AcquireWS:     true,
+	})
+	if res.WSLease != nil {
+		defer h.authzHandler.ReleaseWSLease(res.WSLease)
+	}
+	if res.Cookie != nil {
+		http.SetCookie(w, res.Cookie)
+	}
+
+	switch res.Decision {
+	case authz.DecisionBlock:
+		http.Error(w, "blocked", http.StatusForbidden)
 		return
 
-	case "challenge":
-		metrics.AuthzDecision.WithLabelValues("challenge").Inc()
-		// Redirect to challenge page with return URL (path + query only, no host)
-		returnURL := r.URL.RequestURI()
-		// Sanitize to prevent open redirects (uses existing httputil helper)
-		returnURL = sanitizeReturnURL(returnURL)
-		challengeURL := fmt.Sprintf("%s?return_url=%s", h.cfg.Proxy.ChallengePath, url.QueryEscape(returnURL))
+	case authz.DecisionChallenge:
+		returnURL := sanitizeReturnURL(r.URL.RequestURI())
+		challengeURL := fmt.Sprintf("%s?u=%s", h.cfg.Proxy.ChallengePath, url.QueryEscape(returnURL))
 		http.Redirect(w, r, challengeURL, http.StatusFound)
 		return
 
-	case "allow":
-		metrics.AuthzDecision.WithLabelValues("allow").Inc()
-		// Proxy to origin
-		h.proxyToOrigin(w, r, origin, wsLeaseHeader)
+	case authz.DecisionAllow:
+		h.proxyToOrigin(w, r, origin, meta)
 		return
 
 	default:
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		http.Error(w, "blocked", http.StatusForbidden)
 		return
 	}
 }
 
-// matchRoute finds the appropriate origin for the request
-func (h *Handler) matchRoute(r *http.Request) string {
-	// Simple single-origin mode
+// matchRoute finds the appropriate origin and optional route audience.
+// When both host and path are configured on a route, both must match (AND).
+func (h *Handler) matchRoute(r *http.Request, canonicalPath string) (string, string) {
 	if h.cfg.Proxy.Origin != "" {
-		return h.cfg.Proxy.Origin
+		return h.cfg.Proxy.Origin, ""
 	}
 
-	// Multi-origin routing
 	host := r.Host
-	path := r.URL.Path
-
-	// Try to match routes in order
 	for _, route := range h.routes {
-		// Host-based routing (exact match)
-		if route.host != "" {
-			if host == route.host {
-				return route.origin
-			}
+		if route.host != "" && host != route.host {
+			continue
 		}
-
-		// Path-based routing (regex match)
-		if route.path != nil {
-			if route.path.MatchString(path) {
-				return route.origin
-			}
+		if route.path != nil && !route.path.MatchString(canonicalPath) {
+			continue
 		}
+		return route.origin, route.audience
 	}
 
-	// No match found
-	return ""
+	return "", ""
 }
 
-// checkAuthorization runs the authorization logic and returns the decision, any cookies, and WebSocket lease metadata.
-func (h *Handler) checkAuthorization(r *http.Request) (decision string, statusCode int, cookies []*http.Cookie, wsLeaseHeader string) {
-	// Create a response recorder to capture authz handler output
-	recorder := &authzRecorder{
-		header:     make(http.Header),
-		statusCode: http.StatusOK, // Default to 200 OK
+func (h *Handler) shouldLogCircuitOpen(originURL string, now time.Time) bool {
+	h.cbLogMu.Lock()
+	defer h.cbLogMu.Unlock()
+	if last, ok := h.cbLastWarnAt[originURL]; ok && now.Sub(last) < cbWarnThrottle {
+		return false
 	}
-
-	// Prepare headers for authz handler (mimic NGINX auth_request format)
-	r.Header.Set("X-Original-Method", r.Method)
-	r.Header.Set("X-Original-URI", r.URL.RequestURI())
-
-	// Derive admission identity from the socket and explicitly trusted proxy chain.
-	// Always overwrite the internal header, including when the peer is malformed.
-	clientIP := internalhttp.ClientIPFromHeadersWithTrustedProxies(r, h.cfg.Server.TrustedProxyCIDRs)
-	r.Header.Set("X-Client-IP", clientIP)
-
-	// Check for WebSocket upgrade
-	if isWebSocketUpgrade(r) {
-		r.Header.Set("X-WS-Upgrade", "websocket")
-	}
-
-	// Call authz handler
-	h.authzHandler.ServeHTTP(recorder, r)
-
-	// If WriteHeader was never called, statusCode will be the default (200 OK)
-	if recorder.statusCode == 0 {
-		recorder.statusCode = http.StatusOK
-	}
-
-	// Extract cookies from authz response
-	cookies = parseCookies(recorder.header)
-	wsLeaseHeader = recorder.header.Get(authz.WSLeaseHeader)
-
-	// Map status codes to decisions
-	switch recorder.statusCode {
-	case http.StatusOK, http.StatusNoContent: // 200/204 = ALLOW
-		return "allow", http.StatusOK, cookies, wsLeaseHeader
-	case http.StatusUnauthorized: // 401 = CHALLENGE
-		return "challenge", http.StatusUnauthorized, cookies, wsLeaseHeader
-	case http.StatusForbidden: // 403 = BLOCK
-		return "block", http.StatusForbidden, cookies, wsLeaseHeader
-	default:
-		// Fail open or closed based on config
-		if h.cfg.Modes.FailOpen {
-			return "allow", http.StatusOK, cookies, wsLeaseHeader
-		}
-		return "block", http.StatusForbidden, cookies, wsLeaseHeader
-	}
+	h.cbLastWarnAt[originURL] = now
+	return true
 }
 
 // proxyToOrigin forwards the request to the upstream origin
-func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originURL string, wsLeaseHeader string) {
-	isWSUpgrade := isWebSocketUpgrade(r)
-	var wsLease *authz.WSLease
-	if isWSUpgrade {
-		wsLease = authz.ParseWSLeaseHeader(wsLeaseHeader)
-		if wsLease != nil {
-			defer h.authzHandler.ReleaseWSLease(wsLease)
-		}
-	}
-	// Check circuit breaker (if enabled)
-	var needsRelease bool
+func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originURL string, meta forwardedMeta) {
+	var cb *circuitbreaker.CircuitBreaker
+	var cbGen uint64
 	if h.cfg.Proxy.CircuitBreaker.Enabled {
-		cb := h.circuitBreakers.GetOrCreate(originURL)
+		cb = h.circuitBreakers.GetOrCreate(originURL)
+		var needsRelease bool
 		var err error
-		needsRelease, err = cb.Allow()
+		cbGen, needsRelease, err = cb.AllowWithGen()
 		if err != nil {
-			logger := internalhttp.GetLogger(r.Context())
-			logger.Warn().
-				Str("origin", originURL).
-				Str("state", cb.State().String()).
-				Msg("circuit breaker rejected request")
+			if h.shouldLogCircuitOpen(originURL, time.Now()) {
+				logger := internalhttp.GetLogger(r.Context())
+				logger.Warn().
+					Str("origin", originURL).
+					Str("state", cb.State().String()).
+					Err(err).
+					Msg("circuit breaker rejected request")
+			}
 			metrics.ProxyCircuitOpen.WithLabelValues(originURL).Inc()
 			http.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		// Release half-open probe slot when request completes
 		if needsRelease {
-			defer cb.Release()
+			defer cb.ReleaseGen(cbGen)
 		}
 	}
 
-	// Get or create reverse proxy for this origin
 	proxy := h.getOrCreateProxy(originURL)
 	if proxy == nil {
 		http.Error(w, "invalid origin", http.StatusInternalServerError)
@@ -283,15 +304,15 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 				return
 			}
 		}
-		// If parsing fails, let MaxBytesReader handle it downstream
 	}
 
-	// Limit request body size to prevent memory exhaustion
+	// Limit request body size to prevent memory exhaustion (chunked/streaming bodies too)
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 
-	// Clean up auth-request headers before proxying
+	// Strip internal auth-request headers so forged client headers never reach upstream.
 	r.Header.Del("X-Original-Method")
 	r.Header.Del("X-Original-URI")
+	r.Header.Del("X-Original-Path")
 	r.Header.Del("X-Client-IP")
 	r.Header.Del("X-WS-Upgrade")
 
@@ -301,25 +322,19 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 		logger.Warn().
 			Str("remote_addr", r.RemoteAddr).
 			Msg("request smuggling attempt detected: both Content-Length and Transfer-Encoding present")
-		// Per RFC 7230, Transfer-Encoding takes precedence
 		r.Header.Del("Content-Length")
 	}
 
-	// Clear any existing X-Forwarded-* headers from untrusted clients
-	// The proxy Director will set trusted values
-	r.Header.Del("X-Forwarded-For")
-	r.Header.Del("X-Forwarded-Proto")
-	r.Header.Del("X-Forwarded-Host")
+	origCtx := r.Context()
+	outcome := &proxyOutcome{origCtx: origCtx}
+	ctx := context.WithValue(origCtx, forwardedMetaKey, meta)
+	ctx = context.WithValue(ctx, proxyOutcomeKey, outcome)
 
-	// Add request-level timeout context (in addition to transport timeout)
 	timeoutDuration := time.Duration(h.cfg.Proxy.TimeoutMs) * time.Millisecond
-	ctx, cancel := context.WithTimeout(r.Context(), timeoutDuration)
+	ctx, cancel := context.WithTimeout(ctx, timeoutDuration)
 	defer cancel()
 
-	// Proxy the request with latency tracking and circuit breaker feedback
 	start := time.Now()
-
-	// Wrap response writer to capture status code for circuit breaker
 	var statusCode int
 	wrappedW := &statusCapturingWriter{
 		ResponseWriter: w,
@@ -329,47 +344,45 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 	proxy.ServeHTTP(wrappedW, r.WithContext(ctx))
 	duration := time.Since(start)
 
-	// Record proxy latency metric
 	metrics.ProxyLatency.WithLabelValues(originURL).Observe(duration.Seconds())
 
-	// Record circuit breaker feedback (if enabled)
-	if h.cfg.Proxy.CircuitBreaker.Enabled {
-		cb := h.circuitBreakers.GetOrCreate(originURL)
-
-		// Consider 2xx and 3xx as success, 5xx as failure
-		// 4xx are client errors, not backend failures
-		if statusCode == 0 {
-			statusCode = http.StatusOK // Default if WriteHeader wasn't called
-		}
-
-		if statusCode >= 200 && statusCode < 400 {
-			cb.RecordSuccess()
-		} else if statusCode >= 500 {
-			cb.RecordFailure()
+	// Single place for circuit breaker outcome recording.
+	if cb != nil {
+		switch {
+		case outcome.clientCanceled:
+			// Client disconnected before upstream responded: record neither success nor failure.
+		case outcome.errorHandled:
+			if outcome.recordFailure {
+				cb.RecordFailureGen(cbGen)
+				logger := internalhttp.GetLogger(r.Context())
+				logger.Debug().
+					Str("origin", originURL).
+					Int("status_code", statusCode).
+					Msg("circuit breaker recorded failure")
+			}
+		case statusCode >= 200 && statusCode < 400:
+			cb.RecordSuccessGen(cbGen)
+		case statusCode >= 500:
+			cb.RecordFailureGen(cbGen)
 			logger := internalhttp.GetLogger(r.Context())
 			logger.Debug().
 				Str("origin", originURL).
 				Int("status_code", statusCode).
 				Msg("circuit breaker recorded failure")
 		}
-		// 4xx errors don't count as backend failures
 	}
 }
 
 // getOrCreateProxy returns a reverse proxy for the given origin URL
 func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
-	// Check if we already have a proxy for this origin
 	h.proxiesMu.Lock()
 	if cp, ok := h.proxies[originURL]; ok {
-		// Check if proxy is still fresh (TTL-based expiration for DNS updates)
 		if time.Since(cp.createdAt) < proxyCacheTTL {
-			// Move to front of LRU list (most recently used)
 			h.proxiesLRU.MoveToFront(cp.lruElement)
 			h.proxiesMu.Unlock()
 			metrics.ProxyCacheOps.WithLabelValues("hit").Inc()
 			return cp.proxy
 		}
-		// Expired, need to recreate
 		if transport, ok := cp.proxy.Transport.(*http.Transport); ok {
 			transport.CloseIdleConnections()
 		}
@@ -380,158 +393,194 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 	}
 	h.proxiesMu.Unlock()
 
-	// Cache miss - creating new proxy
 	metrics.ProxyCacheOps.WithLabelValues("miss").Inc()
 
-	// Create new proxy
 	target, err := url.Parse(originURL)
 	if err != nil {
 		log.Error().Str("origin", originURL).Err(err).Msg("failed to parse origin URL")
 		return nil
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(target)
-
-	// Configure proxy transport with configurable timeouts and connection pools
 	timeoutDuration := time.Duration(h.cfg.Proxy.TimeoutMs) * time.Millisecond
-	proxy.Transport = &http.Transport{
-		MaxIdleConns:          h.cfg.Proxy.MaxIdleConns,
-		MaxIdleConnsPerHost:   h.cfg.Proxy.MaxIdleConnsPerHost,
-		MaxConnsPerHost:       h.cfg.Proxy.MaxConnsPerHost,
-		IdleConnTimeout:       time.Duration(h.cfg.Proxy.IdleTimeoutMs) * time.Millisecond,
-		ResponseHeaderTimeout: timeoutDuration,
-		TLSHandshakeTimeout:   timeoutDuration / 3, // 1/3 of total timeout for handshake
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		DisableCompression: false,
-		ForceAttemptHTTP2:  true,
-	}
+	proxy := &httputil.ReverseProxy{
+		BufferPool: &h.bufferPool,
+		Transport: &http.Transport{
+			MaxIdleConns:          h.cfg.Proxy.MaxIdleConns,
+			MaxIdleConnsPerHost:   h.cfg.Proxy.MaxIdleConnsPerHost,
+			MaxConnsPerHost:       h.cfg.Proxy.MaxConnsPerHost,
+			IdleConnTimeout:       time.Duration(h.cfg.Proxy.IdleTimeoutMs) * time.Millisecond,
+			ResponseHeaderTimeout: timeoutDuration,
+			TLSHandshakeTimeout:   timeoutDuration / 3,
+			ExpectContinueTimeout: 1 * time.Second,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			DisableCompression: false,
+			ForceAttemptHTTP2:  true,
+		},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
 
-	// Configure director to set trusted X-Forwarded-* headers and propagate request ID
-	originalDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		originalDirector(req)
+			// ReverseProxy.Rewrite already strips Forwarded and X-Forwarded-{For,Host,Proto}.
+			pr.Out.Header.Del("X-Real-IP")
+			pr.Out.Header.Del("X-Client-IP")
 
-		// Propagate request ID for distributed tracing
-		if requestID := internalhttp.GetRequestID(req.Context()); requestID != "" {
-			req.Header.Set("X-Request-ID", requestID)
-		}
-
-		// Set trusted X-Forwarded-* headers (untrusted ones were deleted earlier)
-		if clientIP := internalhttp.ClientIPFromHeadersWithTrustedProxies(req, h.cfg.Server.TrustedProxyCIDRs); clientIP != "" {
-			// Append to preserve proxy chain if needed
-			if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
-				req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
-			} else {
-				req.Header.Set("X-Forwarded-For", clientIP)
+			if requestID := internalhttp.GetRequestID(pr.In.Context()); requestID != "" {
+				pr.Out.Header.Set("X-Request-ID", requestID)
 			}
-		}
-		req.Header.Set("X-Forwarded-Proto", getScheme(req))
-		req.Header.Set("X-Forwarded-Host", req.Host)
 
-		// Preserve WebSocket upgrade headers end-to-end
-		if strings.ToLower(req.Header.Get("Upgrade")) == "websocket" {
-			req.Header.Set("Connection", "Upgrade")
-		}
-	}
+			if meta, ok := pr.In.Context().Value(forwardedMetaKey).(forwardedMeta); ok {
+				if meta.clientIP != "" {
+					pr.Out.Header.Set("X-Forwarded-For", meta.clientIP)
+				}
+				if meta.externalScheme != "" {
+					pr.Out.Header.Set("X-Forwarded-Proto", meta.externalScheme)
+				}
+				if meta.originalHost != "" {
+					pr.Out.Header.Set("X-Forwarded-Host", meta.originalHost)
+				} else {
+					pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+				}
+			} else {
+				pr.Out.Header.Set("X-Forwarded-Proto", internalhttp.ExternalScheme(pr.In, h.cfg.Server.TrustedProxyCIDRs))
+				pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+			}
 
-	// Error handler with error differentiation and context handling
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		logger := internalhttp.GetLogger(r.Context())
+			// Strip FastGate clearance cookie before forwarding to upstream origin.
+			stripCookie(pr.Out.Header, h.cfg.Cookie.Name)
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			logger := internalhttp.GetLogger(r.Context())
+			outcome, _ := r.Context().Value(proxyOutcomeKey).(*proxyOutcome)
 
-		// Client disconnected - don't log as error or record circuit breaker failure
-		// These are client-side cancellations, not backend failures
-		if err == context.Canceled || err == context.DeadlineExceeded {
-			logger.Debug().
-				Str("origin", originURL).
-				Str("error_type", "context").
-				Msg("proxy request canceled")
-			metrics.ProxyErrors.WithLabelValues(originURL, "context").Inc()
-			return
-		}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				if outcome != nil {
+					outcome.errorHandled = true
+					outcome.recordFailure = false
+				}
+				logger.Warn().
+					Str("origin", originURL).
+					Str("error_type", "max_body").
+					Int64("limit", maxBytesErr.Limit).
+					Msg("request body exceeds max size")
+				metrics.ProxyErrors.WithLabelValues(originURL, "max_body").Inc()
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 
-		// For all other errors, record circuit breaker failure (if enabled)
-		// These indicate backend problems: timeouts, connection failures, DNS issues
-		if h.cfg.Proxy.CircuitBreaker.Enabled {
-			cb := h.circuitBreakers.GetOrCreate(originURL)
-			cb.RecordFailure()
-		}
+			if outcome != nil && outcome.origCtx.Err() == context.Canceled {
+				outcome.errorHandled = true
+				outcome.clientCanceled = true
+				outcome.recordFailure = false
+				logger.Debug().
+					Str("origin", originURL).
+					Str("error_type", "client_canceled").
+					Msg("proxy request canceled by client")
+				metrics.ProxyErrors.WithLabelValues(originURL, "context").Inc()
+				return
+			}
 
-		// Differentiate timeout errors
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			logger.Warn().
-				Str("origin", originURL).
-				Str("error_type", "timeout").
-				Err(err).
-				Msg("proxy timeout")
-			metrics.ProxyErrors.WithLabelValues(originURL, "timeout").Inc()
-			http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
-			return
-		}
+			if outcome != nil {
+				outcome.errorHandled = true
+				outcome.recordFailure = true
+			}
 
-		// DNS errors
-		if dnsErr, ok := err.(*net.DNSError); ok {
+			if errors.Is(err, context.DeadlineExceeded) || (r.Context().Err() == context.DeadlineExceeded && (outcome == nil || outcome.origCtx.Err() == nil)) {
+				logger.Warn().
+					Str("origin", originURL).
+					Str("error_type", "timeout").
+					Err(err).
+					Msg("proxy timeout")
+				metrics.ProxyErrors.WithLabelValues(originURL, "timeout").Inc()
+				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
+
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				logger.Warn().
+					Str("origin", originURL).
+					Str("error_type", "timeout").
+					Err(err).
+					Msg("proxy timeout")
+				metrics.ProxyErrors.WithLabelValues(originURL, "timeout").Inc()
+				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
+
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) {
+				logger.Error().
+					Str("origin", originURL).
+					Str("error_type", "dns").
+					Err(dnsErr).
+					Msg("DNS resolution failed")
+				metrics.ProxyErrors.WithLabelValues(originURL, "dns").Inc()
+				http.Error(w, "service unavailable: DNS error", http.StatusServiceUnavailable)
+				return
+			}
+
+			if strings.Contains(err.Error(), "connection refused") {
+				logger.Error().
+					Str("origin", originURL).
+					Str("error_type", "connection").
+					Err(err).
+					Msg("connection refused")
+				metrics.ProxyErrors.WithLabelValues(originURL, "connection").Inc()
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+
 			logger.Error().
 				Str("origin", originURL).
-				Str("error_type", "dns").
-				Err(dnsErr).
-				Msg("DNS resolution failed")
-			metrics.ProxyErrors.WithLabelValues(originURL, "dns").Inc()
-			http.Error(w, "service unavailable: DNS error", http.StatusServiceUnavailable)
-			return
-		}
-
-		// Connection errors
-		if strings.Contains(err.Error(), "connection refused") {
-			logger.Error().
-				Str("origin", originURL).
-				Str("error_type", "connection").
+				Str("error_type", "other").
 				Err(err).
-				Msg("connection refused")
-			metrics.ProxyErrors.WithLabelValues(originURL, "connection").Inc()
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		// Default to bad gateway
-		logger.Error().
-			Str("origin", originURL).
-			Str("error_type", "other").
-			Err(err).
-			Msg("proxy error")
-		metrics.ProxyErrors.WithLabelValues(originURL, "other").Inc()
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+				Msg("proxy error")
+			metrics.ProxyErrors.WithLabelValues(originURL, "other").Inc()
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
 	}
 
-	// Cache the proxy with size limit and TTL
 	h.proxiesMu.Lock()
 	defer h.proxiesMu.Unlock()
 
-	// Implement LRU cache eviction when at capacity
-	if len(h.proxies) >= maxProxyCacheSize {
-		// Evict least recently used (back of list)
-		if back := h.proxiesLRU.Back(); back != nil {
-			evictCP := back.Value.(*cachedProxy)
-			if transport, ok := evictCP.proxy.Transport.(*http.Transport); ok {
+	if existing, ok := h.proxies[originURL]; ok {
+		if time.Since(existing.createdAt) < proxyCacheTTL {
+			if transport, ok := proxy.Transport.(*http.Transport); ok {
 				transport.CloseIdleConnections()
 			}
-			delete(h.proxies, evictCP.originURL)
-			h.proxiesLRU.Remove(back)
-			metrics.ProxyCacheOps.WithLabelValues("eviction").Inc()
-			metrics.ProxyCacheSize.Set(float64(len(h.proxies)))
+			h.proxiesLRU.MoveToFront(existing.lruElement)
+			return existing.proxy
 		}
+		if transport, ok := existing.proxy.Transport.(*http.Transport); ok {
+			transport.CloseIdleConnections()
+		}
+		h.proxiesLRU.Remove(existing.lruElement)
+		delete(h.proxies, originURL)
+		metrics.ProxyCacheOps.WithLabelValues("expiration").Inc()
 	}
 
-	// Create cached proxy entry
+	for len(h.proxies) >= maxProxyCacheSize {
+		back := h.proxiesLRU.Back()
+		if back == nil {
+			break
+		}
+		evictCP := back.Value.(*cachedProxy)
+		if transport, ok := evictCP.proxy.Transport.(*http.Transport); ok {
+			transport.CloseIdleConnections()
+		}
+		delete(h.proxies, evictCP.originURL)
+		h.proxiesLRU.Remove(back)
+		metrics.ProxyCacheOps.WithLabelValues("eviction").Inc()
+	}
+
 	cp := &cachedProxy{
 		proxy:     proxy,
 		createdAt: time.Now(),
 		originURL: originURL,
 	}
-	// Add to front of LRU list (most recently used)
 	cp.lruElement = h.proxiesLRU.PushFront(cp)
 	h.proxies[originURL] = cp
 	metrics.ProxyCacheSize.Set(float64(len(h.proxies)))
@@ -544,7 +593,6 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	h.proxiesMu.Lock()
 	defer h.proxiesMu.Unlock()
 
-	// Close idle connections in all transports
 	for origin, cp := range h.proxies {
 		if transport, ok := cp.proxy.Transport.(*http.Transport); ok {
 			transport.CloseIdleConnections()
@@ -563,89 +611,54 @@ func (h *Handler) GetCircuitBreakers() map[string]*circuitbreaker.CircuitBreaker
 	return h.circuitBreakers.GetAll()
 }
 
-// Helper functions
-
-// authzRecorder captures the response from the authz handler
-type authzRecorder struct {
-	header     http.Header
-	statusCode int
-	writeOnce  sync.Once
-}
-
-func (r *authzRecorder) Header() http.Header {
-	return r.header
-}
-
-func (r *authzRecorder) Write(b []byte) (int, error) {
-	r.writeOnce.Do(func() {
-		r.statusCode = http.StatusOK
-	})
-	return len(b), nil
-}
-
-func (r *authzRecorder) WriteHeader(statusCode int) {
-	r.writeOnce.Do(func() {
-		r.statusCode = statusCode
-	})
-}
-
-// isWebSocketUpgrade checks if the request is a WebSocket upgrade
-func isWebSocketUpgrade(r *http.Request) bool {
-	if strings.ToLower(r.Header.Get("Upgrade")) != "websocket" {
-		return false
-	}
-
-	// Parse Connection header properly (it's a comma-separated list)
-	conn := strings.ToLower(r.Header.Get("Connection"))
-	for _, token := range strings.Split(conn, ",") {
-		if strings.TrimSpace(token) == "upgrade" {
-			return true
+func headerHasToken(values []string, target string) bool {
+	for _, val := range values {
+		for _, tok := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), target) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// getScheme returns the scheme (http or https) for the request
-func getScheme(r *http.Request) string {
-	if r.TLS != nil {
-		return "https"
-	}
-
-	// Only trust X-Forwarded-Proto if it's a valid scheme
-	if scheme := r.Header.Get("X-Forwarded-Proto"); scheme != "" {
-		scheme = strings.ToLower(scheme)
-		if scheme == "http" || scheme == "https" {
-			return scheme
-		}
-	}
-
-	return "http"
+// isWebSocketUpgrade checks if the request is a valid WebSocket upgrade.
+func isWebSocketUpgrade(r *http.Request) bool {
+	return headerHasToken(r.Header.Values("Upgrade"), "websocket") &&
+		headerHasToken(r.Header.Values("Connection"), "upgrade")
 }
 
-// parseCookies extracts cookies from Set-Cookie headers
-func parseCookies(header http.Header) []*http.Cookie {
-	var cookies []*http.Cookie
-	for _, cookieStr := range header["Set-Cookie"] {
-		if parsed := parseCookie(cookieStr); parsed != nil {
-			cookies = append(cookies, parsed)
+// stripCookie removes the named cookie from header["Cookie"] while preserving all other cookies.
+func stripCookie(header http.Header, name string) {
+	if name == "" {
+		return
+	}
+	rawCookies := header.Values("Cookie")
+	if len(rawCookies) == 0 {
+		return
+	}
+	var kept []string
+	for _, line := range rawCookies {
+		for _, part := range strings.Split(line, ";") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			cookieName := trimmed
+			if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+				cookieName = strings.TrimSpace(trimmed[:eq])
+			}
+			if cookieName == name {
+				continue
+			}
+			kept = append(kept, trimmed)
 		}
 	}
-	return cookies
-}
-
-// parseCookie parses a single Set-Cookie header value
-func parseCookie(setCookie string) *http.Cookie {
-	// Use a dummy request to parse the Set-Cookie header
-	resp := &http.Response{
-		Header: http.Header{
-			"Set-Cookie": []string{setCookie},
-		},
+	if len(kept) == 0 {
+		header.Del("Cookie")
+		return
 	}
-	cookies := resp.Cookies()
-	if len(cookies) > 0 {
-		return cookies[0]
-	}
-	return nil
+	header.Set("Cookie", strings.Join(kept, "; "))
 }
 
 // statusCapturingWriter wraps http.ResponseWriter to capture the status code

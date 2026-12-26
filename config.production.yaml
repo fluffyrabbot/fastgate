@@ -58,12 +58,10 @@ proxy:
     success_threshold: 2         # Close circuit after 2 consecutive successes
     timeout_sec: 30              # Wait 30s before attempting recovery
     minimum_request_threshold: 3 # Need at least 3 requests to trip
-    sliding_window_sec: 10       # Track failures over 10s window
 
 challenge:
   difficulty_bits: 16   # Higher = harder (12-20 recommended, 16 for production)
   ttl_sec: 60
-  max_retries: 3
   nonce_rps_limit: 5.0
   retry_after_sec: 2
 
@@ -103,18 +101,10 @@ policy:
 
 cluster:
   enabled: true
-  bind_addr: "0.0.0.0:7946"
 
   # SECURITY: Supplied by FASTGATE_CLUSTER_SECRET; startup fails if empty
   # All nodes in cluster MUST use the same secret
   secret_key: ""
-
-  # Optional: Multi-node clustering (not yet implemented)
-  # advertise: "10.0.1.5:7946"
-  # seed_nodes:
-  #   - "10.0.1.10:7946"
-  #   - "10.0.1.11:7946"
-  # region: "us-west"
 
 threat_intel:
   enabled: false

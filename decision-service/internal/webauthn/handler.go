@@ -1,10 +1,15 @@
 package webauthn
 
 import (
+	"bytes"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"fastgate/decision-service/internal/config"
@@ -15,26 +20,33 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/golang-jwt/jwt/v5"
 )
+
+const challengeIDLen = 22
+
+var zeroAAGUID [16]byte
 
 // Handler manages WebAuthn challenge creation and verification.
 type Handler struct {
-	WebAuthn    *webauthn.WebAuthn
-	Store       *Store
-	Keyring     *token.Keyring
-	Config      *config.Config
-	RateLimiter *rate.SlidingRPS
+	WebAuthn                *webauthn.WebAuthn
+	Store                   SessionStore
+	Keyring                 *token.Keyring
+	Config                  *config.Config
+	RateLimiter             *rate.SlidingRPS
+	TrustedAttestationRoots *x509.CertPool
 }
 
 // NewHandler creates a new WebAuthn handler.
+// If cfg.WebAuthn.TrustedAttestationRootsFile is set, it loads the PEM root pool
+// and fails closed if the file cannot be read or contains no certificates.
 func NewHandler(cfg *config.Config, kr *token.Keyring, rateLimiter *rate.SlidingRPS) (*Handler, error) {
 	wconfig := &webauthn.Config{
 		RPDisplayName: cfg.WebAuthn.RPName,
 		RPID:          cfg.WebAuthn.RPID,
 		RPOrigins:     cfg.WebAuthn.RPOrigins,
-		// Request direct attestation to see hardware certificates
+		// Request direct attestation to inspect hardware certificate chains.
 		AttestationPreference: protocol.PreferDirectAttestation,
-		// Require platform authenticators (TPM, Touch ID, Windows Hello)
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
 			AuthenticatorAttachment: protocol.Platform,
 			RequireResidentKey:      protocol.ResidentKeyNotRequired(),
@@ -47,16 +59,65 @@ func NewHandler(cfg *config.Config, kr *token.Keyring, rateLimiter *rate.Sliding
 		return nil, fmt.Errorf("webauthn init: %w", err)
 	}
 
+	var roots *x509.CertPool
+	if cfg.WebAuthn.TrustedAttestationRootsFile != "" {
+		pemBytes, err := os.ReadFile(cfg.WebAuthn.TrustedAttestationRootsFile)
+		if err != nil {
+			return nil, fmt.Errorf("read trusted_attestation_roots_file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, errors.New("trusted_attestation_roots_file contained no valid PEM certificates")
+		}
+		roots = pool
+	}
+
 	ttl := time.Duration(cfg.WebAuthn.TTLSec) * time.Second
 	store := NewStore(ttl)
 
 	return &Handler{
-		WebAuthn:    wa,
-		Store:       store,
-		Keyring:     kr,
-		Config:      cfg,
-		RateLimiter: rateLimiter,
+		WebAuthn:                wa,
+		Store:                   store,
+		Keyring:                 kr,
+		Config:                  cfg,
+		RateLimiter:             rateLimiter,
+		TrustedAttestationRoots: roots,
 	}, nil
+}
+
+// Close stops background resources held by the handler's session store.
+func (h *Handler) Close() {
+	if h != nil && h.Store != nil {
+		h.Store.Close()
+	}
+}
+
+func setBodyReadDeadline(w http.ResponseWriter, cfg *config.Config) {
+	readTimeout := 5 * time.Second
+	if cfg != nil && cfg.Server.ReadTimeoutMs > 0 {
+		readTimeout = time.Duration(cfg.Server.ReadTimeoutMs) * time.Millisecond
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+}
+
+func isValidChallengeID(id string) bool {
+	if len(id) != challengeIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func stripQuery(raw string) string {
+	if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+		return raw[:idx]
+	}
+	return raw
 }
 
 // BeginRegistration starts a WebAuthn registration ceremony (credential creation).
@@ -67,7 +128,8 @@ func (h *Handler) BeginRegistration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Per-IP rate limiting
+	logger := httputil.GetLogger(r.Context())
+
 	ip := clientIPFromHeaders(r)
 	if ip != "" && h.RateLimiter != nil {
 		if rps := h.RateLimiter.Add("webauthn-begin:" + ip); rps > 3.0 {
@@ -78,6 +140,7 @@ func (h *Handler) BeginRegistration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	setBodyReadDeadline(w, h.Config)
 	r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
 	defer r.Body.Close()
 
@@ -91,32 +154,32 @@ func (h *Handler) BeginRegistration(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ReturnURL = sanitizeReturnURL(req.ReturnURL)
 
-	// Create ephemeral user
 	user, err := NewEphemeralUser()
 	if err != nil {
-		log.Printf("webauthn: failed to create user: %v", err)
+		logger.Error().Err(err).Msg("webauthn failed to create ephemeral user")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 
-	// Begin registration
 	options, session, err := h.WebAuthn.BeginRegistration(user)
 	if err != nil {
-		log.Printf("webauthn: begin registration failed: %v", err)
+		logger.Error().Err(err).Msg("webauthn begin registration failed")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 
-	log.Printf("webauthn: begin registration success - challenge=%s userID=%x rpID=%s origins=%v",
-		session.Challenge, user.ID, h.WebAuthn.Config.RPID, h.WebAuthn.Config.RPOrigins)
-
-	// Store session
 	challengeID := h.Store.Put(session, user.ID, req.ReturnURL)
 	if challengeID == "" {
-		log.Printf("webauthn: failed to generate challenge ID")
+		logger.Error().Msg("webauthn failed to generate challenge id")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
+
+	logger.Info().
+		Str("challenge_id", challengeID).
+		Str("rp_id", h.WebAuthn.Config.RPID).
+		Str("return_path", stripQuery(req.ReturnURL)).
+		Msg("webauthn registration started")
 
 	resp := struct {
 		*protocol.CredentialCreation
@@ -139,6 +202,8 @@ func (h *Handler) FinishRegistration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	logger := httputil.GetLogger(r.Context())
+
 	ip := clientIPFromHeaders(r)
 	if ip != "" && h.RateLimiter != nil {
 		if rps := h.RateLimiter.Add("webauthn-finish:" + ip); rps > 3.0 {
@@ -149,44 +214,39 @@ func (h *Handler) FinishRegistration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1*1024*1024)
-	defer r.Body.Close()
-
+	// Validate challenge_id against strict 22-char base64url alphabet BEFORE logging.
 	challengeID := r.URL.Query().Get("challenge_id")
-	if challengeID == "" || len(challengeID) > 256 {
-		log.Printf("webauthn: invalid challenge_id: %q", challengeID)
+	if !isValidChallengeID(challengeID) {
+		logger.Warn().Msg("webauthn invalid challenge_id rejected")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_challenge_id"})
 		return
 	}
 
-	log.Printf("webauthn: finish registration - challengeID=%s", challengeID)
+	setBodyReadDeadline(w, h.Config)
+	r.Body = http.MaxBytesReader(w, r.Body, 1*1024*1024)
+	defer r.Body.Close()
 
 	parsedResponse, err := protocol.ParseCredentialCreationResponseBody(r.Body)
 	if err != nil {
-		log.Printf("webauthn: failed to parse attestation response: %v", err)
+		logger.Warn().Str("challenge_id", challengeID).Msg("webauthn failed to parse attestation response")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_attestation"})
 		return
 	}
 
-	log.Printf("webauthn: parsed response - credID=%x type=%s", parsedResponse.Response.AttestationObject, parsedResponse.Type)
-
 	session, userID, returnURL, ok := h.Store.Take(challengeID)
 	if !ok {
-		log.Printf("webauthn: challenge not found in store: %s", challengeID)
+		logger.Warn().Str("challenge_id", challengeID).Msg("webauthn challenge not found")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "challenge_not_found"})
 		return
 	}
 
-	log.Printf("webauthn: retrieved session - challenge=%s userID=%x", session.Challenge, userID)
-
-	// Recreate user from stored ID
 	user := &User{
 		ID:          userID,
 		Name:        "anonymous",
 		DisplayName: "Anonymous User",
 	}
 
-	// SECURITY: Explicitly validate origin before attestation verification (defense-in-depth)
+	// SECURITY: Explicitly validate origin before attestation verification (defense-in-depth).
 	clientDataOrigin := parsedResponse.Response.CollectedClientData.Origin
 	originValid := false
 	for _, allowedOrigin := range h.WebAuthn.Config.RPOrigins {
@@ -196,84 +256,188 @@ func (h *Handler) FinishRegistration(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !originValid {
-		log.Printf("webauthn: origin validation failed - got %s, allowed %v", clientDataOrigin, h.WebAuthn.Config.RPOrigins)
+		logger.Warn().Str("challenge_id", challengeID).Msg("webauthn origin validation failed")
 		metrics.WebAuthnAttestation.WithLabelValues("failed", "origin_mismatch").Inc()
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "origin_not_allowed"})
 		return
 	}
 
-	// Verify attestation
 	credential, err := h.WebAuthn.CreateCredential(user, *session, parsedResponse)
 	if err != nil {
-		log.Printf("webauthn: attestation verification failed: %v (type=%T)", err, err)
-		metrics.WebAuthnAttestation.WithLabelValues("failed", "").Inc()
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "attestation_failed", "detail": err.Error()})
+		logger.Warn().Str("challenge_id", challengeID).Msg("webauthn attestation verification failed")
+		metrics.WebAuthnAttestation.WithLabelValues("failed", "attestation_failed").Inc()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "attestation_failed"})
 		return
 	}
 
-	log.Printf("webauthn: credential created successfully - attType=%s id=%x", credential.AttestationType, credential.ID)
+	// SECURITY (FG-03): Fail closed on "none", self-attestation, zero AAGUID,
+	// missing x5c chain, or untrusted certificate chains.
+	if err := verifyTrustedAttestation(credential, parsedResponse, h.TrustedAttestationRoots); err != nil {
+		logger.Warn().
+			Str("challenge_id", challengeID).
+			Str("att_type", credential.AttestationType).
+			Str("reason", err.Error()).
+			Msg("webauthn attestation rejected as untrusted")
+		metrics.WebAuthnAttestation.WithLabelValues("failed", "attestation_not_trusted").Inc()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "attestation_not_trusted"})
+		return
+	}
 
-	// SECURITY: Determine tier based on attestation format with certificate validation
 	tier := "attested"
-	if isHardwareBacked(credential.AttestationType, credential) {
+	if isHardwareBacked(credential.AttestationType) {
 		tier = "hardware_attested"
-		log.Printf("webauthn: hardware attestation verified - type=%s", credential.AttestationType)
-	} else if credential.AttestationType == "packed" {
-		// Packed without valid cert chain gets standard tier
-		log.Printf("webauthn: packed attestation without cert chain, using standard tier")
 	}
 	metrics.WebAuthnAttestation.WithLabelValues("success", tier).Inc()
 
-	log.Printf("webauthn: issuing token - tier=%s", tier)
-
-	// Issue clearance token
-	ttl := 24 * time.Hour
-	if tier == "attested" {
-		ttl = 12 * time.Hour
+	mode := "enforce"
+	if !h.Config.Modes.Enforce {
+		mode = "observe"
 	}
-
-	tokenStr, err := h.Keyring.Sign(tier, ttl)
+	returnURL = sanitizeReturnURL(returnURL)
+	audience := ""
+	if canonicalRet, err := httputil.CanonicalizePath(returnURL); err == nil {
+		audience = h.Config.RouteAudience(r.Host, canonicalRet)
+	}
+	ttl := h.Config.CookieMaxAge()
+	tokenStr, err := h.Keyring.SignWithOptions(tier, ttl, token.SignOptions{
+		Mode:        mode,
+		PolicyEpoch: h.Config.EffectivePolicyEpoch(),
+		Audience:    audience,
+	})
 	if err != nil {
-		log.Printf("webauthn: failed to sign token: %v", err)
+		logger.Error().Err(err).Msg("webauthn failed to sign token")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 
 	http.SetCookie(w, httputil.BuildCookie(h.Config, tokenStr))
 
-	returnURL = sanitizeReturnURL(returnURL)
+	logger.Info().
+		Str("challenge_id", challengeID).
+		Str("att_type", credential.AttestationType).
+		Str("tier", tier).
+		Str("return_path", stripQuery(returnURL)).
+		Msg("webauthn registration complete")
 
-	log.Printf("webauthn: registration complete - redirecting to %s", returnURL)
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"redirect_url": returnURL,
+		})
+		return
+	}
 
 	w.Header().Set("Location", returnURL)
 	w.WriteHeader(http.StatusFound)
 }
 
-// isHardwareBacked checks if the attestation format indicates hardware-backed credentials.
-// SECURITY: Validates attestation format to prevent tier spoofing.
-// Note: The go-webauthn library validates attestation signatures during CreateCredential,
-// so we trust the attestationType value it returns. Future enhancement: parse and validate
-// X5C cert chains directly from parsedResponse.Response.AttestationObject for defense-in-depth.
-func isHardwareBacked(attestationType string, credential *webauthn.Credential) bool {
+func verifyTrustedAttestation(credential *webauthn.Credential, parsedResponse *protocol.ParsedCredentialCreationData, roots *x509.CertPool) error {
+	if credential == nil || parsedResponse == nil {
+		return errors.New("missing_credential")
+	}
+	switch credential.AttestationType {
+	case "tpm", "apple", "android-safetynet", "packed":
+	default:
+		return errors.New("unsupported_format")
+	}
+	if len(credential.Authenticator.AAGUID) != 16 || bytes.Equal(credential.Authenticator.AAGUID, zeroAAGUID[:]) {
+		return errors.New("zero_aaguid")
+	}
+	if roots == nil {
+		return errors.New("missing_trust_roots")
+	}
+
+	rawCerts, err := extractAttestationX5C(credential.AttestationType, parsedResponse.Response.AttestationObject.AttStatement)
+	if err != nil {
+		return err
+	}
+	if len(rawCerts) == 0 {
+		return errors.New("missing_x5c")
+	}
+
+	certs := make([]*x509.Certificate, 0, len(rawCerts))
+	for _, der := range rawCerts {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return errors.New("invalid_x5c_cert")
+		}
+		certs = append(certs, cert)
+	}
+	leaf := certs[0]
+	if leaf.IsCA {
+		return errors.New("leaf_is_ca")
+	}
+	intermediates := x509.NewCertPool()
+	for _, ic := range certs[1:] {
+		intermediates.AddCert(ic)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}); err != nil {
+		return errors.New("untrusted_x5c_chain")
+	}
+	return nil
+}
+
+func extractAttestationX5C(attType string, attStmt map[string]any) ([][]byte, error) {
+	if raw, ok := attStmt["x5c"]; ok {
+		items, ok := raw.([]any)
+		if !ok || len(items) == 0 {
+			return nil, errors.New("invalid_x5c")
+		}
+		out := make([][]byte, 0, len(items))
+		for _, item := range items {
+			der, ok := item.([]byte)
+			if !ok || len(der) == 0 {
+				return nil, errors.New("invalid_x5c_entry")
+			}
+			out = append(out, der)
+		}
+		return out, nil
+	}
+
+	if attType == "android-safetynet" {
+		respBytes, ok := attStmt["response"].([]byte)
+		if !ok || len(respBytes) == 0 {
+			return nil, errors.New("missing_safetynet_response")
+		}
+		tok, _, err := jwt.NewParser().ParseUnverified(string(respBytes), jwt.MapClaims{})
+		if err != nil {
+			return nil, errors.New("invalid_safetynet_jwt")
+		}
+		raw, ok := tok.Header["x5c"].([]any)
+		if !ok || len(raw) == 0 {
+			return nil, errors.New("missing_x5c")
+		}
+		out := make([][]byte, 0, len(raw))
+		for _, item := range raw {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return nil, errors.New("invalid_x5c_entry")
+			}
+			der, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				return nil, errors.New("invalid_x5c_entry")
+			}
+			out = append(out, der)
+		}
+		return out, nil
+	}
+
+	return nil, errors.New("missing_x5c")
+}
+
+func isHardwareBacked(attestationType string) bool {
 	switch attestationType {
 	case "tpm", "apple", "android-safetynet":
-		// These formats always indicate hardware-backed authenticators
 		return true
-	case "packed":
-		// SECURITY: The go-webauthn library distinguishes between:
-		// - Packed with X5C (hardware attestation)
-		// - Packed without X5C (self-attestation, software)
-		// We trust the library's validation, but for maximum security we only
-		// grant hardware_attested tier to tpm/apple/android-safetynet.
-		// Packed format requires manual cert chain inspection (future TODO).
-		return false
 	default:
-		// "none" format or unknown = no attestation = lowest tier
 		return false
 	}
 }
 
-// Use httputil package for shared helpers
 var (
 	writeJSON           = httputil.WriteJSON
 	sanitizeReturnURL   = httputil.SanitizeReturnURL

@@ -29,11 +29,6 @@ func (u *User) WebAuthnDisplayName() string {
 	return u.DisplayName
 }
 
-// WebAuthnIcon returns the user's icon URL (required by webauthn.User interface)
-func (u *User) WebAuthnIcon() string {
-	return "" // No icon for anonymous users
-}
-
 // WebAuthnCredentials returns the user's credentials (required by webauthn.User interface)
 // For FastGate's use case, we don't store credentials (stateless authentication)
 func (u *User) WebAuthnCredentials() []webauthn.Credential {

@@ -1,8 +1,10 @@
 package circuitbreaker
 
 import (
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -44,18 +46,15 @@ func TestCircuitOpens_AfterFailures(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 5 * time.Second,
 		MinimumRequestThreshold: 3,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Generate enough requests to meet minimum threshold
 	for i := 0; i < 3; i++ {
 		if _, err := cb.Allow(); err != nil {
 			t.Fatalf("unexpected error on request %d: %v", i, err)
 		}
 	}
 
-	// Record failures
 	for i := 0; i < 3; i++ {
 		cb.RecordFailure()
 	}
@@ -65,9 +64,8 @@ func TestCircuitOpens_AfterFailures(t *testing.T) {
 			config.FailureThreshold, cb.State())
 	}
 
-	// Circuit should now reject requests
-	if _, err := cb.Allow(); err == nil {
-		t.Error("expected open circuit to reject requests")
+	if _, err := cb.Allow(); !errors.Is(err, ErrCircuitOpen) {
+		t.Errorf("expected ErrCircuitOpen, got: %v", err)
 	}
 }
 
@@ -77,12 +75,10 @@ func TestCircuitDoesNotOpen_InsufficientRequests(t *testing.T) {
 		FailureThreshold:        3,
 		SuccessThreshold:        2,
 		Timeout:                 5 * time.Second,
-		MinimumRequestThreshold: 10, // High threshold
-		SlidingWindowSize:       10 * time.Second,
+		MinimumRequestThreshold: 10,
 	}
 	cb := New("test-backend", config)
 
-	// Generate failures but below minimum threshold
 	for i := 0; i < 3; i++ {
 		cb.Allow()
 		cb.RecordFailure()
@@ -98,13 +94,11 @@ func TestCircuitHalfOpen_AfterTimeout(t *testing.T) {
 	config := Config{
 		FailureThreshold:        2,
 		SuccessThreshold:        2,
-		Timeout:                 100 * time.Millisecond, // Short timeout for testing
+		Timeout:                 100 * time.Millisecond,
 		MinimumRequestThreshold: 2,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Open the circuit
 	for i := 0; i < 2; i++ {
 		cb.Allow()
 	}
@@ -115,10 +109,8 @@ func TestCircuitHalfOpen_AfterTimeout(t *testing.T) {
 		t.Fatal("circuit should be open")
 	}
 
-	// Wait for timeout
 	time.Sleep(150 * time.Millisecond)
 
-	// Next request should transition to half-open
 	if _, err := cb.Allow(); err != nil {
 		t.Errorf("expected circuit to allow request after timeout, got error: %v", err)
 	}
@@ -135,18 +127,15 @@ func TestCircuitCloses_AfterSuccesses(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 50 * time.Millisecond,
 		MinimumRequestThreshold: 2,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Open the circuit
 	for i := 0; i < 2; i++ {
 		cb.Allow()
 	}
 	cb.RecordFailure()
 	cb.RecordFailure()
 
-	// Wait for timeout and transition to half-open
 	time.Sleep(100 * time.Millisecond)
 	cb.Allow()
 
@@ -154,19 +143,17 @@ func TestCircuitCloses_AfterSuccesses(t *testing.T) {
 		t.Fatalf("expected half-open state, got: %v", cb.State())
 	}
 
-	// Record successes
-	cb.RecordSuccess() // First success
+	cb.RecordSuccess()
 	if cb.State() != StateHalfOpen {
 		t.Error("circuit should remain half-open after first success")
 	}
 
-	cb.RecordSuccess() // Second success - should close
+	cb.RecordSuccess()
 	if cb.State() != StateClosed {
 		t.Errorf("expected circuit to close after %d successes, got: %v",
 			config.SuccessThreshold, cb.State())
 	}
 
-	// Should allow requests now
 	if _, err := cb.Allow(); err != nil {
 		t.Errorf("closed circuit should allow requests, got error: %v", err)
 	}
@@ -179,18 +166,15 @@ func TestCircuitReopens_OnHalfOpenFailure(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 50 * time.Millisecond,
 		MinimumRequestThreshold: 2,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Open the circuit
 	for i := 0; i < 2; i++ {
 		cb.Allow()
 	}
 	cb.RecordFailure()
 	cb.RecordFailure()
 
-	// Wait and transition to half-open
 	time.Sleep(100 * time.Millisecond)
 	cb.Allow()
 
@@ -198,7 +182,6 @@ func TestCircuitReopens_OnHalfOpenFailure(t *testing.T) {
 		t.Fatalf("expected half-open state, got: %v", cb.State())
 	}
 
-	// Record a failure - should immediately reopen
 	cb.RecordFailure()
 
 	if cb.State() != StateOpen {
@@ -213,11 +196,9 @@ func TestSuccess_ResetsFailures(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 5 * time.Second,
 		MinimumRequestThreshold: 3,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Record some failures
 	for i := 0; i < 3; i++ {
 		cb.Allow()
 	}
@@ -228,7 +209,6 @@ func TestSuccess_ResetsFailures(t *testing.T) {
 		t.Errorf("expected 2 failures, got %d", cb.failures.Load())
 	}
 
-	// Record a success - should reset failure counter
 	cb.RecordSuccess()
 
 	if cb.failures.Load() != 0 {
@@ -240,6 +220,139 @@ func TestSuccess_ResetsFailures(t *testing.T) {
 	}
 }
 
+// Test Half-Open probe limit strictly enforced across concurrent open->half-open transition
+func TestHalfOpen_ConcurrentProbeLimitAndStaleRelease(t *testing.T) {
+	const successThreshold = 2
+	cb := New("race-backend", Config{
+		FailureThreshold:        2,
+		SuccessThreshold:        successThreshold,
+		Timeout:                 25 * time.Millisecond,
+		MinimumRequestThreshold: 2,
+	})
+
+	// Open the circuit.
+	cb.Allow()
+	cb.Allow()
+	cb.RecordFailure()
+	cb.RecordFailure()
+	if cb.State() != StateOpen {
+		t.Fatalf("expected open, got %v", cb.State())
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Hammer AllowWithGen concurrently across open -> half-open transition without releasing yet.
+	const workers = 64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var admitted atomic.Int64
+	var probeLimitErrs atomic.Int64
+	gens := make(chan uint64, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			gen, needsRelease, err := cb.AllowWithGen()
+			if err != nil {
+				if errors.Is(err, ErrHalfOpenProbeLimit) {
+					probeLimitErrs.Add(1)
+				}
+				return
+			}
+			if !needsRelease {
+				t.Errorf("expected needsRelease=true during half-open transition")
+				return
+			}
+			admitted.Add(1)
+			gens <- gen
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(gens)
+
+	if admitted.Load() != successThreshold {
+		t.Fatalf("admitted %d concurrent half-open probes, want strictly %d", admitted.Load(), successThreshold)
+	}
+	if probeLimitErrs.Load() != workers-successThreshold {
+		t.Fatalf("got %d ErrHalfOpenProbeLimit, want %d", probeLimitErrs.Load(), workers-successThreshold)
+	}
+
+	var staleGen uint64
+	for g := range gens {
+		staleGen = g
+	}
+
+	// Reopen and advance into a brand-new half-open generation.
+	cb.RecordFailureGen(staleGen)
+	if cb.State() != StateOpen {
+		t.Fatalf("expected reopened state, got %v", cb.State())
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	newGen, needsRelease, err := cb.AllowWithGen()
+	if err != nil || !needsRelease {
+		t.Fatalf("expected new half-open probe, got gen=%d needsRelease=%v err=%v", newGen, needsRelease, err)
+	}
+	if newGen == staleGen {
+		t.Fatalf("expected generation to advance beyond %d", staleGen)
+	}
+
+	// Stale ReleaseGen/RecordFailureGen/RecordSuccessGen must all be no-ops.
+	cb.ReleaseGen(staleGen)
+	cb.RecordFailureGen(staleGen)
+	cb.RecordSuccessGen(staleGen)
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("stale call mutated state to %v", cb.State())
+	}
+	if got := cb.requests.Load(); got != 1 {
+		t.Fatalf("stale ReleaseGen changed active probe count to %d, want 1", got)
+	}
+	if got := cb.successes.Load(); got != 0 {
+		t.Fatalf("stale RecordSuccessGen changed successes to %d, want 0", got)
+	}
+
+	cb.ReleaseGen(newGen)
+	if got := cb.requests.Load(); got != 0 {
+		t.Fatalf("matching ReleaseGen left active probe count %d, want 0", got)
+	}
+}
+
+// Test ReadyToProbe reports readiness accurately without mutating state.
+func TestReadyToProbe(t *testing.T) {
+	cb := New("ready-backend", Config{
+		FailureThreshold:        2,
+		SuccessThreshold:        1,
+		Timeout:                 100 * time.Millisecond,
+		MinimumRequestThreshold: 2,
+	})
+
+	if !cb.ReadyToProbe(time.Now()) {
+		t.Fatal("closed circuit must be ready to probe")
+	}
+
+	cb.Allow()
+	cb.Allow()
+	cb.RecordFailure()
+	cb.RecordFailure()
+	if cb.State() != StateOpen {
+		t.Fatalf("expected open, got %v", cb.State())
+	}
+
+	lastFail := cb.Stats().LastFailTime
+	if cb.ReadyToProbe(lastFail.Add(50 * time.Millisecond)) {
+		t.Fatal("open circuit before timeout must not be ready to probe")
+	}
+	if !cb.ReadyToProbe(lastFail.Add(100 * time.Millisecond)) {
+		t.Fatal("open circuit at timeout must be ready to probe")
+	}
+	if cb.State() != StateOpen {
+		t.Fatalf("ReadyToProbe must be side-effect free, got state %v", cb.State())
+	}
+}
+
 // Test concurrent access safety
 func TestConcurrentAccess(t *testing.T) {
 	config := Config{
@@ -247,23 +360,23 @@ func TestConcurrentAccess(t *testing.T) {
 		SuccessThreshold:        5,
 		Timeout:                 100 * time.Millisecond,
 		MinimumRequestThreshold: 5,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
 	var wg sync.WaitGroup
 	concurrency := 100
 
-	// Concurrent Allow() calls
 	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cb.Allow()
+			gen, needsRelease, err := cb.AllowWithGen()
+			if err == nil && needsRelease {
+				defer cb.ReleaseGen(gen)
+			}
 		}()
 	}
 
-	// Concurrent RecordSuccess() calls
 	for i := 0; i < concurrency/2; i++ {
 		wg.Add(1)
 		go func() {
@@ -272,7 +385,6 @@ func TestConcurrentAccess(t *testing.T) {
 		}()
 	}
 
-	// Concurrent RecordFailure() calls
 	for i := 0; i < concurrency/2; i++ {
 		wg.Add(1)
 		go func() {
@@ -283,7 +395,6 @@ func TestConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 
-	// Just verify no panics and circuit is in a valid state
 	state := cb.State()
 	if state != StateClosed && state != StateOpen && state != StateHalfOpen {
 		t.Errorf("invalid circuit state after concurrent access: %v", state)
@@ -337,11 +448,9 @@ func TestManager_Reset(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 5 * time.Second,
 		MinimumRequestThreshold: 2,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	manager := NewManager(config)
 
-	// Create and open a circuit
 	cb := manager.GetOrCreate("backend-1")
 	for i := 0; i < 2; i++ {
 		cb.Allow()
@@ -353,7 +462,6 @@ func TestManager_Reset(t *testing.T) {
 		t.Fatal("circuit should be open")
 	}
 
-	// Reset all circuits
 	manager.Reset()
 
 	if cb.State() != StateClosed {
@@ -368,11 +476,9 @@ func TestReset(t *testing.T) {
 		SuccessThreshold:        2,
 		Timeout:                 5 * time.Second,
 		MinimumRequestThreshold: 2,
-		SlidingWindowSize:       10 * time.Second,
 	}
 	cb := New("test-backend", config)
 
-	// Open the circuit
 	for i := 0; i < 2; i++ {
 		cb.Allow()
 	}
@@ -383,7 +489,6 @@ func TestReset(t *testing.T) {
 		t.Fatal("circuit should be open")
 	}
 
-	// Reset
 	cb.Reset()
 
 	if cb.State() != StateClosed {
@@ -402,7 +507,6 @@ func TestStats(t *testing.T) {
 	config := DefaultConfig()
 	cb := New("test-backend", config)
 
-	// Generate some activity
 	cb.Allow()
 	cb.Allow()
 	cb.RecordFailure()
@@ -470,28 +574,19 @@ func TestDefaultConfig(t *testing.T) {
 	if config.MinimumRequestThreshold != 3 {
 		t.Errorf("expected minimum request threshold=3, got: %d", config.MinimumRequestThreshold)
 	}
-
-	if config.SlidingWindowSize != 10*time.Second {
-		t.Errorf("expected sliding window=10s, got: %v", config.SlidingWindowSize)
-	}
 }
 
 // Test zero/invalid config values
-// Note: Config validation (in config.go) prevents these values in production.
-// This test documents the actual circuit breaker behavior with invalid configs.
 func TestZeroConfigValues(t *testing.T) {
 	t.Run("zero failure threshold opens immediately", func(t *testing.T) {
-		// With FailureThreshold=0, any failure (>= 0) opens the circuit
 		config := Config{
 			FailureThreshold:        0,
 			SuccessThreshold:        2,
 			Timeout:                 5 * time.Second,
 			MinimumRequestThreshold: 0,
-			SlidingWindowSize:       10 * time.Second,
 		}
 		cb := New("test-backend", config)
 
-		// First failure should open circuit (>= 0)
 		cb.Allow()
 		cb.RecordFailure()
 
@@ -501,17 +596,14 @@ func TestZeroConfigValues(t *testing.T) {
 	})
 
 	t.Run("zero success threshold closes immediately", func(t *testing.T) {
-		// With SuccessThreshold=0, any success (>= 0) closes the circuit
 		config := Config{
 			FailureThreshold:        2,
 			SuccessThreshold:        0,
 			Timeout:                 50 * time.Millisecond,
 			MinimumRequestThreshold: 1,
-			SlidingWindowSize:       10 * time.Second,
 		}
 		cb := New("test-backend", config)
 
-		// Open the circuit
 		cb.Allow()
 		cb.Allow()
 		cb.RecordFailure()
@@ -521,11 +613,9 @@ func TestZeroConfigValues(t *testing.T) {
 			t.Fatal("circuit should be open")
 		}
 
-		// Wait and transition to half-open
 		time.Sleep(100 * time.Millisecond)
 		cb.Allow()
 
-		// First success should close circuit (>= 0)
 		cb.RecordSuccess()
 
 		if cb.State() != StateClosed {
@@ -534,17 +624,14 @@ func TestZeroConfigValues(t *testing.T) {
 	})
 
 	t.Run("negative thresholds are undefined behavior", func(t *testing.T) {
-		// Config validation prevents this, but document behavior if it happens
 		config := Config{
 			FailureThreshold:        -1,
 			SuccessThreshold:        2,
 			Timeout:                 5 * time.Second,
 			MinimumRequestThreshold: 1,
-			SlidingWindowSize:       10 * time.Second,
 		}
 		cb := New("test-backend", config)
 
-		// With negative threshold, circuit will never open (no value >= -1)
 		for i := 0; i < 10; i++ {
 			cb.Allow()
 			cb.RecordFailure()
@@ -556,7 +643,6 @@ func TestZeroConfigValues(t *testing.T) {
 	})
 }
 
-// Benchmark concurrent Allow() calls
 func BenchmarkAllow(b *testing.B) {
 	config := DefaultConfig()
 	cb := New("test-backend", config)
@@ -568,7 +654,6 @@ func BenchmarkAllow(b *testing.B) {
 	})
 }
 
-// Benchmark RecordSuccess
 func BenchmarkRecordSuccess(b *testing.B) {
 	config := DefaultConfig()
 	cb := New("test-backend", config)
@@ -581,7 +666,6 @@ func BenchmarkRecordSuccess(b *testing.B) {
 	})
 }
 
-// Benchmark RecordFailure
 func BenchmarkRecordFailure(b *testing.B) {
 	config := DefaultConfig()
 	cb := New("test-backend", config)

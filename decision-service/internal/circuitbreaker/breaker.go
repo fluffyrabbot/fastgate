@@ -1,7 +1,7 @@
 package circuitbreaker
 
 import (
-	"fmt"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,6 +9,13 @@ import (
 	"fastgate/decision-service/internal/metrics"
 
 	"github.com/rs/zerolog/log"
+)
+
+var (
+	// ErrCircuitOpen is returned when requests are rejected because the circuit is open.
+	ErrCircuitOpen = errors.New("circuit breaker open")
+	// ErrHalfOpenProbeLimit is returned when concurrent half-open probes reach SuccessThreshold.
+	ErrHalfOpenProbeLimit = errors.New("circuit breaker half-open probe limit reached")
 )
 
 // State represents the circuit breaker state
@@ -36,7 +43,9 @@ func (s State) String() string {
 	}
 }
 
-// Config holds circuit breaker configuration
+// Config holds circuit breaker configuration.
+// Failures are tracked consecutively until a success resets the failure count
+// or FailureThreshold is reached with at least MinimumRequestThreshold requests seen.
 type Config struct {
 	// FailureThreshold is the number of consecutive failures before opening
 	FailureThreshold int
@@ -44,20 +53,17 @@ type Config struct {
 	SuccessThreshold int
 	// Timeout is how long to wait in open state before attempting half-open
 	Timeout time.Duration
-	// MinimumRequestThreshold is minimum requests in window before tripping
+	// MinimumRequestThreshold is minimum requests seen in closed state before tripping
 	MinimumRequestThreshold int
-	// SlidingWindowSize is the time window for tracking failures
-	SlidingWindowSize time.Duration
 }
 
 // DefaultConfig returns sensible defaults for a circuit breaker
 func DefaultConfig() Config {
 	return Config{
-		FailureThreshold:        5,               // Open after 5 consecutive failures
-		SuccessThreshold:        2,               // Close after 2 consecutive successes
+		FailureThreshold:        5,                // Open after 5 consecutive failures
+		SuccessThreshold:        2,                // Close after 2 consecutive successes
 		Timeout:                 30 * time.Second, // Try recovery after 30s
-		MinimumRequestThreshold: 3,               // Need at least 3 requests to trip
-		SlidingWindowSize:       10 * time.Second, // 10s sliding window
+		MinimumRequestThreshold: 3,                // Need at least 3 requests to trip
 	}
 }
 
@@ -66,14 +72,15 @@ type CircuitBreaker struct {
 	name   string
 	config Config
 
-	state         atomic.Int32 // State (using atomic for lock-free reads)
-	failures      atomic.Int64 // Consecutive failure count (Int64 to prevent overflow)
-	successes     atomic.Int64 // Consecutive success count (in half-open)
-	requests      atomic.Int64 // Total requests in current window
-	lastFailTime  atomic.Int64 // Unix nano timestamp of last failure
-	lastStateTime atomic.Int64 // Unix nano timestamp of last state change
+	state         atomic.Int32  // State (using atomic for lock-free reads)
+	failures      atomic.Int64  // Consecutive failure count (Int64 to prevent overflow)
+	successes     atomic.Int64  // Consecutive success count (in half-open)
+	requests      atomic.Int64  // Total requests in closed state; active probes in half-open
+	lastFailTime  atomic.Int64  // Unix nano timestamp of last failure
+	lastStateTime atomic.Int64  // Unix nano timestamp of last state change
+	generation    atomic.Uint64 // Monotonic generation incremented on every state transition and Reset
 
-	mu sync.RWMutex // Protects state transitions
+	mu sync.RWMutex // Protects state transitions and half-open probe reservations
 }
 
 // New creates a new circuit breaker for a backend
@@ -93,145 +100,198 @@ func New(name string, config Config) *CircuitBreaker {
 	return cb
 }
 
-// Allow checks if a request is allowed to proceed
-// Returns: error if request is rejected, needsRelease=true if caller must call Release() when done
+// Allow checks if a request is allowed to proceed.
+// Returns needsRelease=true if the caller must call Release() when done.
 func (cb *CircuitBreaker) Allow() (needsRelease bool, err error) {
-	state := State(cb.state.Load())
+	_, needsRelease, err = cb.AllowWithGen()
+	return needsRelease, err
+}
 
-	switch state {
-	case StateClosed:
-		// Normal operation - no release needed, we track totals not concurrency
+// AllowWithGen checks if a request is allowed to proceed and returns the breaker generation
+// so ReleaseGen/RecordSuccessGen/RecordFailureGen ignore stale completions across transitions.
+func (cb *CircuitBreaker) AllowWithGen() (gen uint64, needsRelease bool, err error) {
+	cb.mu.RLock()
+	if State(cb.state.Load()) == StateClosed {
+		gen = cb.generation.Load()
 		cb.requests.Add(1)
-		return false, nil
+		cb.mu.RUnlock()
+		return gen, false, nil
+	}
+	cb.mu.RUnlock()
+
+	cb.mu.Lock()
+	switch State(cb.state.Load()) {
+	case StateClosed:
+		gen = cb.generation.Load()
+		cb.requests.Add(1)
+		cb.mu.Unlock()
+		return gen, false, nil
 
 	case StateOpen:
-		// Check if timeout has elapsed
 		now := time.Now()
 		lastFail := time.Unix(0, cb.lastFailTime.Load())
-		elapsed := now.Sub(lastFail)
-
-		if elapsed >= cb.config.Timeout {
-			// Attempt transition to half-open
-			cb.mu.Lock()
-			// Double-check state hasn't changed
-			if State(cb.state.Load()) == StateOpen {
-				cb.transitionTo(StateHalfOpen)
-				cb.mu.Unlock()
-				cb.requests.Add(1)
-				return true, nil // Caller MUST release this half-open probe
-			}
+		if now.Sub(lastFail) >= cb.config.Timeout {
+			cb.transitionTo(StateHalfOpen)
+			cb.requests.Store(1)
+			gen = cb.generation.Load()
 			cb.mu.Unlock()
+			metrics.ProxyCircuitHalfOpenProbes.WithLabelValues(cb.name).Inc()
+			return gen, true, nil
 		}
-
-		// Calculate time until retry
-		timeUntilRetry := cb.config.Timeout - elapsed
-		return false, fmt.Errorf("circuit breaker open for %s (retry in %v)", cb.name, timeUntilRetry.Round(time.Second))
+		cb.mu.Unlock()
+		return 0, false, ErrCircuitOpen
 
 	case StateHalfOpen:
-		// Allow limited requests to test backend health (prevent thundering herd)
-		// Only allow up to SuccessThreshold concurrent probes
-		currentRequests := cb.requests.Add(1)
-		if int(currentRequests) > cb.config.SuccessThreshold {
-			cb.requests.Add(-1) // Rollback
-			return false, fmt.Errorf("circuit breaker half-open for %s: probe limit reached", cb.name)
+		limit := cb.config.SuccessThreshold
+		if limit <= 0 {
+			limit = 1
 		}
-		// Record that we're allowing a probe request
+		cur := cb.requests.Load()
+		if int(cur) >= limit {
+			cb.mu.Unlock()
+			return 0, false, ErrHalfOpenProbeLimit
+		}
+		cb.requests.Store(cur + 1)
+		gen = cb.generation.Load()
+		cb.mu.Unlock()
 		metrics.ProxyCircuitHalfOpenProbes.WithLabelValues(cb.name).Inc()
-		return true, nil // Caller MUST release this half-open probe
+		return gen, true, nil
 
 	default:
-		return false, fmt.Errorf("circuit breaker in unknown state")
+		cb.mu.Unlock()
+		return 0, false, ErrCircuitOpen
 	}
 }
 
-// Release decrements the request counter (for half-open concurrent request tracking)
-// Must be called in defer after Allow() returns needsRelease=true
+// Release decrements the active half-open probe counter.
+// Prefer ReleaseGen so stale probes from prior generations cannot decrement a new generation.
 func (cb *CircuitBreaker) Release() {
-	// Only decrement if in half-open (concurrent tracking)
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
 	if State(cb.state.Load()) == StateHalfOpen {
-		cb.requests.Add(-1)
+		if cb.requests.Load() > 0 {
+			cb.requests.Add(-1)
+		}
 	}
 }
 
-// RecordSuccess records a successful request
-func (cb *CircuitBreaker) RecordSuccess() {
-	state := State(cb.state.Load())
+// ReleaseGen decrements the active half-open probe counter only if gen matches
+// the current breaker generation.
+func (cb *CircuitBreaker) ReleaseGen(gen uint64) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.generation.Load() != gen {
+		return
+	}
+	if State(cb.state.Load()) == StateHalfOpen {
+		if cb.requests.Load() > 0 {
+			cb.requests.Add(-1)
+		}
+	}
+}
 
-	switch state {
+// RecordSuccess records a successful request.
+func (cb *CircuitBreaker) RecordSuccess() {
+	cb.mu.RLock()
+	if State(cb.state.Load()) == StateClosed {
+		if cb.failures.Load() != 0 {
+			cb.failures.Store(0)
+		}
+		cb.mu.RUnlock()
+		return
+	}
+	cb.mu.RUnlock()
+
+	cb.mu.Lock()
+	cb.recordSuccessLocked()
+	cb.mu.Unlock()
+}
+
+// RecordSuccessGen records a successful request only if gen matches the current generation.
+func (cb *CircuitBreaker) RecordSuccessGen(gen uint64) {
+	cb.mu.RLock()
+	if cb.generation.Load() != gen {
+		cb.mu.RUnlock()
+		return
+	}
+	if State(cb.state.Load()) == StateClosed {
+		if cb.failures.Load() != 0 {
+			cb.failures.Store(0)
+		}
+		cb.mu.RUnlock()
+		return
+	}
+	cb.mu.RUnlock()
+
+	cb.mu.Lock()
+	if cb.generation.Load() == gen {
+		cb.recordSuccessLocked()
+	}
+	cb.mu.Unlock()
+}
+
+func (cb *CircuitBreaker) recordSuccessLocked() {
+	switch State(cb.state.Load()) {
 	case StateClosed:
-		// Reset failure count on success
 		cb.failures.Store(0)
 
 	case StateHalfOpen:
-		// Increment success counter
 		successes := cb.successes.Add(1)
-
-		// Check if we've hit success threshold
 		if int(successes) >= cb.config.SuccessThreshold {
-			cb.mu.Lock()
-			// Double-check we're still in half-open
-			if State(cb.state.Load()) == StateHalfOpen {
-				cb.transitionTo(StateClosed)
-				cb.failures.Store(0)
-				cb.successes.Store(0)
-				log.Info().
-					Str("backend", cb.name).
-					Int("successes", int(successes)).
-					Msg("circuit breaker recovered")
-			}
-			cb.mu.Unlock()
+			cb.transitionTo(StateClosed)
+			log.Info().
+				Str("backend", cb.name).
+				Int("successes", int(successes)).
+				Msg("circuit breaker recovered")
 		}
 
 	case StateOpen:
-		// Shouldn't happen, but handle gracefully
 		log.Warn().
 			Str("backend", cb.name).
 			Msg("received success while circuit breaker open")
 	}
 }
 
-// RecordFailure records a failed request
+// RecordFailure records a failed request.
 func (cb *CircuitBreaker) RecordFailure() {
-	now := time.Now()
-	cb.lastFailTime.Store(now.UnixNano())
+	cb.mu.Lock()
+	cb.recordFailureLocked()
+	cb.mu.Unlock()
+}
 
-	state := State(cb.state.Load())
+// RecordFailureGen records a failed request only if gen matches the current generation.
+func (cb *CircuitBreaker) RecordFailureGen(gen uint64) {
+	cb.mu.Lock()
+	if cb.generation.Load() == gen {
+		cb.recordFailureLocked()
+	}
+	cb.mu.Unlock()
+}
 
-	switch state {
+func (cb *CircuitBreaker) recordFailureLocked() {
+	cb.lastFailTime.Store(time.Now().UnixNano())
+
+	switch State(cb.state.Load()) {
 	case StateClosed:
 		failures := cb.failures.Add(1)
 		requests := cb.requests.Load()
-
-		// Check if we should open the circuit
 		if int(failures) >= cb.config.FailureThreshold &&
-		   int(requests) >= cb.config.MinimumRequestThreshold {
-			cb.mu.Lock()
-			// Double-check state hasn't changed
-			if State(cb.state.Load()) == StateClosed {
-				cb.transitionTo(StateOpen)
-				log.Error().
-					Str("backend", cb.name).
-					Int("failures", int(failures)).
-					Int("requests", int(requests)).
-					Msg("circuit breaker opened")
-			}
-			cb.mu.Unlock()
+			int(requests) >= cb.config.MinimumRequestThreshold {
+			cb.transitionTo(StateOpen)
+			log.Error().
+				Str("backend", cb.name).
+				Int("failures", int(failures)).
+				Int("requests", int(requests)).
+				Msg("circuit breaker opened")
 		}
 
 	case StateHalfOpen:
-		// Any failure in half-open immediately reopens circuit
-		cb.mu.Lock()
-		if State(cb.state.Load()) == StateHalfOpen {
-			cb.transitionTo(StateOpen)
-			cb.successes.Store(0)
-			log.Warn().
-				Str("backend", cb.name).
-				Msg("circuit breaker reopened after half-open failure")
-		}
-		cb.mu.Unlock()
+		cb.transitionTo(StateOpen)
+		log.Warn().
+			Str("backend", cb.name).
+			Msg("circuit breaker reopened after half-open failure")
 
 	case StateOpen:
-		// Already open, just update timestamp
 		failures := cb.failures.Add(1)
 		log.Debug().
 			Str("backend", cb.name).
@@ -240,20 +300,27 @@ func (cb *CircuitBreaker) RecordFailure() {
 	}
 }
 
-// transitionTo changes the circuit breaker state (caller must hold mu lock)
+// transitionTo changes the circuit breaker state (caller must hold cb.mu lock).
+// Counters are reset and generation incremented before publishing the new state.
 func (cb *CircuitBreaker) transitionTo(newState State) {
 	oldState := State(cb.state.Load())
-	cb.state.Store(int32(newState))
-	cb.lastStateTime.Store(time.Now().UnixNano())
 
-	// Reset counters on state change
+	// Reset counters and advance generation before publishing new state.
 	cb.requests.Store(0)
+	if newState == StateHalfOpen || newState == StateClosed {
+		cb.successes.Store(0)
+	}
+	if newState == StateClosed {
+		cb.failures.Store(0)
+	}
+	cb.generation.Add(1)
+	cb.lastStateTime.Store(time.Now().UnixNano())
+	cb.state.Store(int32(newState))
 
 	// Update Prometheus metrics
 	metrics.ProxyCircuitState.WithLabelValues(cb.name).Set(float64(newState))
 	metrics.ProxyCircuitTransitions.WithLabelValues(cb.name, oldState.String(), newState.String()).Inc()
 
-	// Track circuit opens for alerting
 	if newState == StateOpen {
 		metrics.ProxyCircuitOpens.WithLabelValues(cb.name).Inc()
 	}
@@ -270,19 +337,29 @@ func (cb *CircuitBreaker) State() State {
 	return State(cb.state.Load())
 }
 
+// ReadyToProbe reports whether the breaker is not open or its open timeout has
+// elapsed so a probe may be attempted without waiting for prior visitor traffic.
+func (cb *CircuitBreaker) ReadyToProbe(now time.Time) bool {
+	if State(cb.state.Load()) != StateOpen {
+		return true
+	}
+	lastFail := time.Unix(0, cb.lastFailTime.Load())
+	return now.Sub(lastFail) >= cb.config.Timeout
+}
+
 // Stats returns current circuit breaker statistics
 func (cb *CircuitBreaker) Stats() Stats {
 	return Stats{
-		Name:              cb.name,
-		State:             State(cb.state.Load()),
-		Failures:          int(cb.failures.Load()),
-		Successes:         int(cb.successes.Load()),
-		Requests:          int(cb.requests.Load()),
-		LastFailTime:      time.Unix(0, cb.lastFailTime.Load()),
-		LastStateTime:     time.Unix(0, cb.lastStateTime.Load()),
-		FailureThreshold:  cb.config.FailureThreshold,
-		SuccessThreshold:  cb.config.SuccessThreshold,
-		Timeout:           cb.config.Timeout,
+		Name:             cb.name,
+		State:            State(cb.state.Load()),
+		Failures:         int(cb.failures.Load()),
+		Successes:        int(cb.successes.Load()),
+		Requests:         int(cb.requests.Load()),
+		LastFailTime:     time.Unix(0, cb.lastFailTime.Load()),
+		LastStateTime:    time.Unix(0, cb.lastStateTime.Load()),
+		FailureThreshold: cb.config.FailureThreshold,
+		SuccessThreshold: cb.config.SuccessThreshold,
+		Timeout:          cb.config.Timeout,
 	}
 }
 
@@ -306,12 +383,15 @@ func (cb *CircuitBreaker) Reset() {
 	defer cb.mu.Unlock()
 
 	now := time.Now().UnixNano()
-	cb.state.Store(int32(StateClosed))
 	cb.failures.Store(0)
 	cb.successes.Store(0)
 	cb.requests.Store(0)
+	cb.generation.Add(1)
 	cb.lastStateTime.Store(now)
 	cb.lastFailTime.Store(now) // Reset to prevent stale timestamps
+	cb.state.Store(int32(StateClosed))
+
+	metrics.ProxyCircuitState.WithLabelValues(cb.name).Set(float64(StateClosed))
 
 	log.Info().
 		Str("backend", cb.name).
