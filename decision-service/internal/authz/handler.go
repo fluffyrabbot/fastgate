@@ -319,8 +319,12 @@ func (h *Handler) Authorize(ctx context.Context, in AuthzInput) AuthzResult {
 	var lease *WSLease
 	if in.WSUpgrade {
 		if in.AcquireWS {
+			tokKey := ""
+			if tokValid {
+				tokKey = h.wsSessionKey(claims, in.RawToken)
+			}
 			var reason string
-			lease, reason = h.tryAcquireWS(canonicalIP, "")
+			lease, reason = h.tryAcquireWS(canonicalIP, tokKey)
 			if reason != "" {
 				metrics.AuthzDecision.WithLabelValues("challenge").Inc()
 				metrics.WSUpgrades.WithLabelValues("deny").Inc()
@@ -424,9 +428,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if method == "" {
 		method = r.Method
 	}
-	rawURI := r.Header.Get("X-Original-Path")
+	// Prefer raw escaped X-Original-URI ($request_uri) so CanonicalizePath inspects
+	// raw percent-encodings exactly once (preventing NGINX pre-decode bypasses and
+	// double-decode false positives on literal %25). If X-Original-Path ($uri) is
+	// also present, fail closed if NGINX's decoded path disagrees with canonicalPath.
+	origURI := r.Header.Get("X-Original-URI")
+	origPath := r.Header.Get("X-Original-Path")
+	rawURI := origURI
 	if rawURI == "" {
-		rawURI = r.Header.Get("X-Original-URI")
+		rawURI = origPath
 	}
 	if rawURI == "" {
 		rawURI = r.URL.RequestURI()
@@ -435,6 +445,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.AuthzDecision.WithLabelValues("block").Inc()
 		setReasonHeaders(w, []string{"invalid_path"}, h.Cfg.Policy.BlockThreshold)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if origURI != "" && origPath != "" && origPath != canonicalPath {
+		metrics.AuthzDecision.WithLabelValues("block").Inc()
+		setReasonHeaders(w, []string{"path_mismatch"}, h.Cfg.Policy.BlockThreshold)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}

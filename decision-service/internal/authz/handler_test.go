@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -453,6 +454,72 @@ func TestAuthorize_CanonicalPathInvalidTokenPartitionAndDefensiveClamp(t *testin
 	if wBad.Code != http.StatusForbidden {
 		t.Fatalf("encoded slash: got %d, want 403", wBad.Code)
 	}
+
+	// FG-06 (NGINX dual-header contract): X-Original-Path ($uri) alongside X-Original-URI ($request_uri).
+	for _, tc := range []struct {
+		name     string
+		origURI  string
+		origPath string
+		wantCode int
+	}{
+		{"traversal_bypass_attempt", "/admin/..%2fpublic", "/public", http.StatusForbidden},
+		{"encoded_slash_bypass_attempt", "/api/%2fadmin", "/api/admin", http.StatusForbidden},
+		{"path_mismatch_fail_closed", "/admin/delete", "/public", http.StatusForbidden},
+		{"literal_percent_not_double_decoded", "/safe/%25percent", "/safe/%percent", http.StatusNoContent},
+		{"encoded_admin_matches_path_rule", "/%61dmin/panel?x=1", "/admin/panel", http.StatusUnauthorized},
+	} {
+		t.Run("nginx_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/v1/authz", nil)
+			req.Header.Set("X-Original-URI", tc.origURI)
+			req.Header.Set("X-Original-Path", tc.origPath)
+			req.Header.Set("User-Agent", "Mozilla/5.0")
+			req.Header.Set("Accept-Language", "en-US")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: got %d, want %d (reason=%q)", tc.name, rec.Code, tc.wantCode, rec.Header().Get("X-FastGate-Reason"))
+			}
+		})
+	}
+
+	// FG-04 / FG-10: Valid token with low-confidence intel hit falling through to full scoring
+	// must still enforce WSConcTok (per_token) without dropping token key or double-releasing IP.
+	cfgWS := mockConfig()
+	cfgWS.Policy.WSConcurrency.PerIP = 5
+	cfgWS.Policy.WSConcurrency.PerToken = 1
+	krWS := mockKeyring(t)
+	hWS := NewHandler(cfgWS, krWS)
+	hWS.IntelStore = intel.NewStore(100)
+	defer hWS.IntelStore.Close()
+	lowIntelIP := "198.51.100.88"
+	hWS.IntelStore.Add(&intel.Indicator{
+		Type: intel.IndicatorIPv4, Value: lowIntelIP, Confidence: 20, ValidUntil: time.Now().Add(time.Hour),
+	})
+	tokWS, err := krWS.Sign("low", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resWS1 := hWS.Authorize(context.Background(), AuthzInput{
+		Method: "GET", CanonicalPath: "/ws", ClientIP: lowIntelIP,
+		WSUpgrade: true, AcquireWS: true, UserAgent: "Mozilla/5.0", HasLang: true, RawToken: tokWS,
+	})
+	if resWS1.Decision != DecisionAllow || resWS1.WSLease == nil || resWS1.WSLease.TokenKey == "" {
+		t.Fatalf("expected 1st low-intel WS upgrade to acquire IP+token lease, got %+v", resWS1)
+	}
+	defer hWS.ReleaseWSLease(resWS1.WSLease)
+	resWS2 := hWS.Authorize(context.Background(), AuthzInput{
+		Method: "GET", CanonicalPath: "/ws", ClientIP: lowIntelIP,
+		WSUpgrade: true, AcquireWS: true, UserAgent: "Mozilla/5.0", HasLang: true, RawToken: tokWS,
+	})
+	if resWS2.Decision != DecisionChallenge || resWS2.WSLease != nil || !slices.Contains(resWS2.Reasons, "ws_concurrency_token") {
+		t.Fatalf("expected 2nd same-token low-intel WS upgrade denied by per_token, got %+v", resWS2)
+	}
+	// Verify IP slot count remained 1 (not decremented to 0 by double-release).
+	ok, cur := hWS.WSConcIP.Acquire("ip:"+lowIntelIP, 5)
+	if !ok || cur != 2 {
+		t.Fatalf("expected IP count=2 after probe (1 live + 1 probe), got ok=%v cur=%d", ok, cur)
+	}
+	hWS.WSConcIP.Release("ip:" + lowIntelIP)
 
 	// FG-17: Defensive clamp in authz prevents negative confidence from subtracting risk.
 	negIP := "198.51.100.77"

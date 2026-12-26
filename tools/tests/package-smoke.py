@@ -268,10 +268,14 @@ finally:
                 edge_ip = next(str(h) for h in reversed(list(net.hosts())) if str(h) != origin_ip)
             config['proxy']['enabled'] = False
             config['server']['trusted_proxies'] = [edge_ip + '/32']
+            config['policy']['paths'] = [
+                {'pattern': '^/protected', 'base': 60},
+                {'pattern': '^/(assets-admin|_next/image|static/)', 'base': 60},
+            ]
             config_file.write_text(json.dumps(config))
             backend = decision('-decision', ('CHALLENGE_PAGE_DIR=/absent',), alias='decision')
             wait_ready(backend)
-            assert request(backend, '/v1/authz', headers={'X-Original-URI': '/protected'})[0] in (401, 403)
+            assert request(backend, '/v1/authz', headers={'X-Original-URI': '/protected'})[0] == 403
             assert request(backend, '/metrics')[0] == 404
             nginx_image = 'localhost/' + prefix + '-nginx'
             build(context, 'deploy/nginx.Dockerfile', nginx_image)
@@ -290,6 +294,7 @@ finally:
                 logs = run('logs', edge)
                 raise AssertionError(logs.stdout + logs.stderr)
             assert request(edge, '/v1/authz', headers={'X-Client-IP': '1.2.3.4'})[0] in (403, 404)
+            assert request(edge, '/static/x')[0] == 200
             assert request(edge, '/assets-admin')[0] == 302
             assert request(edge, '/_next/image')[0] == 302
             assert request(edge, '/static/x', method='POST')[0] == 302
@@ -309,8 +314,12 @@ finally:
                 response = request(edge, urljoin(page_path, asset))
                 assert response[0] == 200 and response[2] == (context / 'challenge-page' / asset).read_text(), 'NGINX page script not served: ' + asset
             assert request(edge, '/__uam/missing.js')[0] == 404
-            status, _, body = request(edge, '/protected', headers={'Cookie': cookie})
-            assert status == 200 and json.loads(body)['synthetic_origin']
+            status, _, body = request(edge, '/protected', headers={'Cookie': 'session=app123; ' + cookie})
+            origin_payload = json.loads(body)
+            assert status == 200 and origin_payload['synthetic_origin']
+            upstream_cookie = origin_payload['headers'].get('Cookie', '')
+            assert 'Clearance=' not in upstream_cookie, 'Clearance cookie leaked to origin: ' + upstream_cookie
+            assert 'session=app123' in upstream_cookie, 'Application cookie lost upstream: ' + upstream_cookie
             assert request(edge, '/v1/challenge/nonce', {'return_url': '/protected'})[0] == 200
             print('PASS: NGINX-owned index/scripts, missing asset, auth_request redirect/clearance/origin, same-origin nonce API.', flush=True)
 
