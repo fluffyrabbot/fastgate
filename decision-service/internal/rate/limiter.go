@@ -20,19 +20,23 @@ Defaults are safe for MVP. You can tune capacities at construction time.
 // =========================
 
 type SlidingRPS struct {
-	mu      sync.Mutex
-	window  int           // seconds
-	cap     int           // max keys to retain
-	items   map[string]*list.Element
-	lru     *list.List    // front = most recently used
-	nowFunc func() int64  // for tests; defaults to time.Now().Unix()
+	mu              sync.Mutex
+	window          int          // seconds
+	cap             int          // max keys to retain
+	items           map[string]*list.Element
+	lru             *list.List   // front = most recently used
+	nowFunc         func() int64 // for tests; defaults to time.Now().Unix()
+	warnedHigh      bool
+	lastWarnSec     int64
+	suppressedWarns uint64
+	OnSizeChange    func(int) // optional observer called outside s.mu
 }
 
 type rpsEntry struct {
 	key      string
-	startSec int64       // first second seen (for span calculation)
-	lastSec  int64       // last updated second
-	buckets  []uint16    // len == window; counts per second bucket
+	startSec int64    // first second seen (for span calculation)
+	lastSec  int64    // last updated second
+	buckets  []uint16 // len == window; counts per second bucket
 }
 
 // NewSlidingRPS creates a 10k-capacity RPS estimator with a given window (seconds).
@@ -51,10 +55,17 @@ func NewSlidingRPSWithCapacity(window, capacity int) *SlidingRPS {
 	return &SlidingRPS{
 		window:  window,
 		cap:     capacity,
-		items:   make(map[string]*list.Element, capacity/2),
+		items:   make(map[string]*list.Element),
 		lru:     list.New(),
 		nowFunc: func() int64 { return time.Now().Unix() },
 	}
+}
+
+// Len returns the current number of tracked keys.
+func (s *SlidingRPS) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lru.Len()
 }
 
 // Add records an event for key and returns the estimated RPS across the recent window.
@@ -62,46 +73,78 @@ func NewSlidingRPSWithCapacity(window, capacity int) *SlidingRPS {
 func (s *SlidingRPS) Add(key string) float64 {
 	now := s.nowFunc()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	// SECURITY: Monitor capacity to detect DoS attacks via key explosion
-	currentSize := s.lru.Len()
-	if currentSize > s.cap*90/100 {
-		// Alert when approaching 90% capacity (only log occasionally to avoid spam)
-		if currentSize%100 == 0 {
-			log.Printf("SECURITY WARNING: rate limiter approaching capacity (%d/%d entries)", currentSize, s.cap)
-		}
-	}
-
-	// Fast path: update existing entry
+	var rps float64
+	sizeChanged := false
 	if el, ok := s.items[key]; ok {
+		// Fast path: update existing entry
 		en := el.Value.(*rpsEntry)
 		s.advance(en, now)
 		s.incrementTail(en)
 		s.lru.MoveToFront(el)
-		return s.estimate(en, now)
+		rps = s.estimate(en, now)
+	} else {
+		// New key
+		if s.lru.Len() >= s.cap {
+			// Evict LRU
+			back := s.lru.Back()
+			if back != nil {
+				del := back.Value.(*rpsEntry)
+				delete(s.items, del.key)
+				s.lru.Remove(back)
+			}
+		} else {
+			sizeChanged = true
+		}
+		en := &rpsEntry{
+			key:      key,
+			startSec: now,
+			lastSec:  now,
+			buckets:  make([]uint16, s.window),
+		}
+		en.buckets[s.window-1] = 1
+		el := s.lru.PushFront(en)
+		s.items[key] = el
+		rps = s.estimate(en, now)
 	}
 
-	// New key
-	if s.lru.Len() >= s.cap {
-		// Evict LRU
-		back := s.lru.Back()
-		if back != nil {
-			del := back.Value.(*rpsEntry)
-			delete(s.items, del.key)
-			s.lru.Remove(back)
+	// SECURITY: Monitor capacity to detect DoS attacks via key explosion.
+	// Emit warnings on threshold crossing and at most once per 60s thereafter,
+	// always outside s.mu so logging cannot stall hot-path contenders.
+	currentSize := s.lru.Len()
+	highWater := s.cap * 90 / 100
+	lowWater := s.cap * 80 / 100
+	emitWarn := false
+	var warnSuppressed uint64
+	if currentSize > highWater {
+		if !s.warnedHigh || now-s.lastWarnSec >= 60 {
+			s.warnedHigh = true
+			s.lastWarnSec = now
+			warnSuppressed = s.suppressedWarns
+			s.suppressedWarns = 0
+			emitWarn = true
+		} else {
+			s.suppressedWarns++
+		}
+	} else if currentSize < lowWater {
+		s.warnedHigh = false
+		s.suppressedWarns = 0
+	}
+	onSizeChange := s.OnSizeChange
+	capLimit := s.cap
+	s.mu.Unlock()
+
+	if emitWarn {
+		if warnSuppressed > 0 {
+			log.Printf("SECURITY WARNING: rate limiter approaching capacity (%d/%d entries; %d suppressed)", currentSize, capLimit, warnSuppressed)
+		} else {
+			log.Printf("SECURITY WARNING: rate limiter approaching capacity (%d/%d entries)", currentSize, capLimit)
 		}
 	}
-	en := &rpsEntry{
-		key:      key,
-		startSec: now,
-		lastSec:  now,
-		buckets:  make([]uint16, s.window),
+	if sizeChanged && onSizeChange != nil {
+		onSizeChange(currentSize)
 	}
-	en.buckets[s.window-1] = 1
-	el := s.lru.PushFront(en)
-	s.items[key] = el
-	return s.estimate(en, now)
+	return rps
 }
 
 // advance shifts the second-buckets forward to catch up with now.
@@ -158,32 +201,35 @@ func (s *SlidingRPS) estimate(en *rpsEntry, now int64) float64 {
 // ============================
 
 type Concurrency struct {
-	mu      sync.Mutex
-	cap     int
-	items   map[string]*list.Element
-	lru     *list.List
-	idleTTL time.Duration
-	nowFunc func() time.Time
+	mu       sync.Mutex
+	cap      int
+	items    map[string]*list.Element
+	lru      *list.List
+	idleList *list.List // FIFO ordered by idle timestamp: front = oldest idle, back = newest idle
+	idleTTL  time.Duration
+	nowFunc  func() time.Time
 }
 
 type concEntry struct {
 	key      string
 	count    int
 	lastSeen time.Time
+	idleElem *list.Element // element in idleList when count == 0
 }
 
 // NewConcurrency creates a bounded per-key concurrency gauge.
-// Keys with zero count are eligible for LRU eviction; active keys are retained.
+// Keys with zero count are eligible for FIFO idle eviction; active keys are retained.
 func NewConcurrency(capacity int) *Concurrency {
 	if capacity <= 0 {
 		capacity = 50000
 	}
 	return &Concurrency{
-		cap:     capacity,
-		items:   make(map[string]*list.Element, capacity/2),
-		lru:     list.New(),
-		idleTTL: 120 * time.Second,
-		nowFunc: time.Now,
+		cap:      capacity,
+		items:    make(map[string]*list.Element),
+		lru:      list.New(),
+		idleList: list.New(),
+		idleTTL:  120 * time.Second,
+		nowFunc:  time.Now,
 	}
 }
 
@@ -203,6 +249,10 @@ func (c *Concurrency) Acquire(key string, max int) (bool, int) {
 			en.lastSeen = now
 			c.lru.MoveToFront(el)
 			return false, en.count
+		}
+		if en.count == 0 && en.idleElem != nil {
+			c.idleList.Remove(en.idleElem)
+			en.idleElem = nil
 		}
 		en.count++
 		en.lastSeen = now
@@ -234,28 +284,36 @@ func (c *Concurrency) Release(key string) {
 		}
 		en.lastSeen = now
 		if en.count == 0 {
-			// Move to back so it's the first to be evicted later
 			c.lru.MoveToBack(el)
+			if en.idleElem != nil {
+				c.idleList.MoveToBack(en.idleElem)
+			} else {
+				en.idleElem = c.idleList.PushBack(el)
+			}
 		} else {
 			c.lru.MoveToFront(el)
 		}
 	}
 }
 
-// evictIdleZeros drops zero-count keys that haven't been seen recently.
+// evictIdleZeros drops zero-count keys that haven't been seen recently in FIFO idle order.
 func (c *Concurrency) evictIdleZeros(now time.Time) {
-	if c.lru.Len() == 0 {
-		return
-	}
-	for c.lru.Len() > 0 {
-		back := c.lru.Back()
-		en := back.Value.(*concEntry)
-		if en.count == 0 && now.Sub(en.lastSeen) >= c.idleTTL {
-			delete(c.items, en.key)
-			c.lru.Remove(back)
+	for c.idleList.Len() > 0 {
+		front := c.idleList.Front()
+		lruEl := front.Value.(*list.Element)
+		en := lruEl.Value.(*concEntry)
+		if en.count != 0 {
+			en.idleElem = nil
+			c.idleList.Remove(front)
 			continue
 		}
-		// Stop once we reach an entry that is either active or not idle
-		break
+		if now.Sub(en.lastSeen) < c.idleTTL {
+			// Oldest idle entry is not yet expired.
+			break
+		}
+		en.idleElem = nil
+		c.idleList.Remove(front)
+		delete(c.items, en.key)
+		c.lru.Remove(lruEl)
 	}
 }

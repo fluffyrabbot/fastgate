@@ -1,6 +1,9 @@
 package rate
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 	"time"
 )
@@ -163,4 +166,145 @@ func TestConcurrency_LRU(t *testing.T) {
 	if !ok {
 		t.Error("should acquire k3 after k1 expired")
 	}
+}
+
+func TestConcurrency_FIFOIdleEviction_NotHiddenByRecentRelease(t *testing.T) {
+	c := NewConcurrency(2)
+	mockTime := time.Unix(1000, 0)
+	c.nowFunc = func() time.Time { return mockTime }
+
+	if ok, cur := c.Acquire("k1", 1); !ok || cur != 1 {
+		t.Fatalf("acquire k1 failed: ok=%v cur=%d", ok, cur)
+	}
+	if ok, cur := c.Acquire("k2", 1); !ok || cur != 1 {
+		t.Fatalf("acquire k2 failed: ok=%v cur=%d", ok, cur)
+	}
+
+	// Release k1 at t=0 (becomes oldest idle).
+	c.Release("k1")
+
+	// Advance 130s (> 120s idleTTL) and release k2 at t=130s (newer idle).
+	mockTime = mockTime.Add(130 * time.Second)
+	c.Release("k2")
+
+	// k3 must evict k1 even though k2 was released more recently.
+	if ok, cur := c.Acquire("k3", 1); !ok || cur != 1 {
+		t.Fatalf("expected k3 to evict expired k1, got ok=%v cur=%d", ok, cur)
+	}
+
+	c.mu.Lock()
+	_, hasK1 := c.items["k1"]
+	_, hasK2 := c.items["k2"]
+	_, hasK3 := c.items["k3"]
+	idleLen := c.idleList.Len()
+	c.mu.Unlock()
+
+	if hasK1 {
+		t.Fatal("expected k1 to be evicted")
+	}
+	if !hasK2 || !hasK3 {
+		t.Fatalf("expected k2 and k3 to remain tracked (hasK2=%v hasK3=%v)", hasK2, hasK3)
+	}
+	if idleLen != 1 {
+		t.Fatalf("expected 1 idle entry (k2), got %d", idleLen)
+	}
+
+	// Re-acquiring k2 must detach it from idleList so it cannot be evicted while active.
+	if ok, cur := c.Acquire("k2", 1); !ok || cur != 1 {
+		t.Fatalf("re-acquire k2 failed: ok=%v cur=%d", ok, cur)
+	}
+	c.mu.Lock()
+	idleLen = c.idleList.Len()
+	c.mu.Unlock()
+	if idleLen != 0 {
+		t.Fatalf("expected 0 idle entries after k2 re-acquired, got %d", idleLen)
+	}
+}
+
+func TestSlidingRPS_SaturationWarningBoundedAndAccurate(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	})
+
+	rps := NewSlidingRPSWithCapacity(10, 10000)
+	now := int64(1000)
+	rps.nowFunc = func() int64 { return now }
+
+	var sizeUpdates int
+	rps.OnSizeChange = func(n int) {
+		sizeUpdates = n
+	}
+
+	// Fill 10,000 distinct keys at t=1000.
+	for i := 0; i < 10000; i++ {
+		got := rps.Add("k" + string(rune('a'+(i%26))) + "-" + itoa(i))
+		if got != 1.0 {
+			t.Fatalf("key %d first Add: got rps %f, want 1.0", i, got)
+		}
+	}
+	if rps.Len() != 10000 {
+		t.Fatalf("Len() = %d, want 10000", rps.Len())
+	}
+	if sizeUpdates != 10000 {
+		t.Fatalf("OnSizeChange last value = %d, want 10000", sizeUpdates)
+	}
+
+	// Run 10,000 additional Add calls while saturated at the same second.
+	for i := 0; i < 10000; i++ {
+		got := rps.Add("extra-" + itoa(i))
+		if got != 1.0 {
+			t.Fatalf("extra %d Add: got rps %f, want 1.0", i, got)
+		}
+	}
+	// Verify repeated hit on hot key still returns exact RPS.
+	if got := rps.Add("hot"); got != 1.0 {
+		t.Fatalf("hot 1st Add: got %f, want 1.0", got)
+	}
+	if got := rps.Add("hot"); got != 2.0 {
+		t.Fatalf("hot 2nd Add: got %f, want 2.0", got)
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 warning emission within 60s window, got %d:\n%s", len(lines), buf.String())
+	}
+
+	// Advance 60s and confirm a single summary warning with suppressed count is emitted.
+	now += 60
+	rps.Add("after-60s")
+	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 warnings after 60s, got %d:\n%s", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[1], "suppressed") {
+		t.Fatalf("expected suppressed count in summary warning, got %q", lines[1])
+	}
+
+	// Further calls within the next 60s remain suppressed.
+	now += 59
+	rps.Add("still-suppressed")
+	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected warning to remain suppressed at +59s, got %d:\n%s", len(lines), buf.String())
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }

@@ -1,6 +1,7 @@
 package token
 
 import (
+	"bytes"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -122,5 +123,110 @@ func TestNewKeyringAcceptsStandardBase64(t *testing.T) {
 func TestNewKeyringRejectsInvalidBase64(t *testing.T) {
 	if _, err := NewKeyring("HS256", map[string]string{"v1": "not base64!"}, "v1", "fastgate", 30); err == nil {
 		t.Fatal("NewKeyring accepted a key that is not base64")
+	}
+}
+
+func TestKeyring_SignUniqueJTIWithinSameSecond(t *testing.T) {
+	kr := mockKeyring(t)
+	tok1, err := kr.Sign("low", time.Hour)
+	if err != nil {
+		t.Fatalf("Sign 1 failed: %v", err)
+	}
+	tok2, err := kr.Sign("low", time.Hour)
+	if err != nil {
+		t.Fatalf("Sign 2 failed: %v", err)
+	}
+	if tok1 == tok2 {
+		t.Fatal("expected distinct tokens for two Sign calls in the same second")
+	}
+	c1, ok, err := kr.Verify(tok1, 0)
+	if err != nil || !ok {
+		t.Fatalf("Verify tok1: ok=%v err=%v", ok, err)
+	}
+	c2, ok, err := kr.Verify(tok2, 0)
+	if err != nil || !ok {
+		t.Fatalf("Verify tok2: ok=%v err=%v", ok, err)
+	}
+	if c1.ID == "" || c2.ID == "" || c1.ID == c2.ID {
+		t.Fatalf("expected distinct non-empty jtis, got %q and %q", c1.ID, c2.ID)
+	}
+	if c1.Mode != "enforce" {
+		t.Fatalf("expected default mode enforce, got %q", c1.Mode)
+	}
+}
+
+func TestKeyring_SignWithOptionsRoundTripAndRefresh(t *testing.T) {
+	kr := mockKeyring(t)
+	opts := SignOptions{
+		SessionID:   "stable-session-123",
+		Mode:        "observe",
+		PolicyEpoch: "epoch-42",
+		Audience:    "https://admin.example.test",
+	}
+	tok, err := kr.SignWithOptions("attested", 30*time.Minute, opts)
+	if err != nil {
+		t.Fatalf("SignWithOptions failed: %v", err)
+	}
+	claims, ok, err := kr.Verify(tok, 0)
+	if err != nil || !ok {
+		t.Fatalf("Verify failed: ok=%v err=%v", ok, err)
+	}
+	if claims.ID != opts.SessionID {
+		t.Errorf("jti = %q, want %q", claims.ID, opts.SessionID)
+	}
+	if claims.Mode != opts.Mode {
+		t.Errorf("mode = %q, want %q", claims.Mode, opts.Mode)
+	}
+	if claims.PolicyEpoch != opts.PolicyEpoch {
+		t.Errorf("pe = %q, want %q", claims.PolicyEpoch, opts.PolicyEpoch)
+	}
+	if len(claims.Audience) != 1 || claims.Audience[0] != opts.Audience {
+		t.Errorf("aud = %v, want [%q]", claims.Audience, opts.Audience)
+	}
+	// Refresh preserving SessionID
+	refreshed, err := kr.SignWithOptions("attested", time.Hour, SignOptions{
+		SessionID:   claims.ID,
+		Mode:        "enforce",
+		PolicyEpoch: "epoch-42",
+	})
+	if err != nil {
+		t.Fatalf("refresh SignWithOptions failed: %v", err)
+	}
+	rc, ok, err := kr.Verify(refreshed, 0)
+	if err != nil || !ok {
+		t.Fatalf("Verify refreshed failed: ok=%v err=%v", ok, err)
+	}
+	if rc.ID != opts.SessionID {
+		t.Errorf("refreshed jti = %q, want %q", rc.ID, opts.SessionID)
+	}
+	if rc.Mode != "enforce" {
+		t.Errorf("refreshed mode = %q, want enforce", rc.Mode)
+	}
+	if len(rc.Audience) != 0 {
+		t.Errorf("expected empty audience when unset, got %v", rc.Audience)
+	}
+}
+
+func TestDecodeSecretAllFourVariants(t *testing.T) {
+	// Contains bytes that produce both '+'/'/' (or '-'/'_') and '=' padding.
+	raw := []byte{0xfb, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04}
+	encodings := []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	}
+	for i, enc := range encodings {
+		encoded := enc.EncodeToString(raw)
+		got, err := DecodeSecret(encoded)
+		if err != nil {
+			t.Fatalf("variant %d (%q): unexpected error: %v", i, encoded, err)
+		}
+		if !bytes.Equal(got, raw) {
+			t.Fatalf("variant %d (%q): got %x, want %x", i, encoded, got, raw)
+		}
+	}
+	if _, err := DecodeSecret("not-valid!!!"); err == nil {
+		t.Fatal("DecodeSecret accepted invalid base64")
 	}
 }

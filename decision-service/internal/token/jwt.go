@@ -1,6 +1,7 @@
 package token
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
@@ -13,8 +14,17 @@ import (
 // ---- Public types ----
 
 type ClearanceClaims struct {
-	Tier string `json:"tier"`
+	Tier        string `json:"tier"`
+	Mode        string `json:"mode,omitempty"`
+	PolicyEpoch string `json:"pe,omitempty"`
 	jwt.RegisteredClaims
+}
+
+type SignOptions struct {
+	SessionID   string // if empty, generates 16-byte random base64url jti
+	Mode        string // "enforce" | "observe" (default "enforce")
+	PolicyEpoch string
+	Audience    string
 }
 
 type Keyring struct {
@@ -25,6 +35,7 @@ type Keyring struct {
 	SkewSec    int
 	// MaxTTL caps Sign() to a safe window to avoid very long-lived clearances.
 	MaxTTL time.Duration
+	parser *jwt.Parser
 }
 
 // ---- Errors (exported for potential callers/tests) ----
@@ -50,7 +61,9 @@ var secretEncodings = []*base64.Encoding{
 	base64.StdEncoding,
 }
 
-func decodeSecret(s string) ([]byte, error) {
+// DecodeSecret decodes a secret encoded with any of the four base64 variants
+// (RawURL, URL, RawStd, Std).
+func DecodeSecret(s string) ([]byte, error) {
 	for _, enc := range secretEncodings {
 		if dec, err := enc.DecodeString(s); err == nil {
 			return dec, nil
@@ -75,9 +88,13 @@ func NewKeyring(alg string, keys map[string]string, current, iss string, skew in
 		SkewSec: skew,
 		// Reasonable default max TTL for a clearance cookie.
 		MaxTTL: 24 * time.Hour,
+		parser: jwt.NewParser(
+			jwt.WithValidMethods([]string{alg}),
+			jwt.WithStrictDecoding(),
+		),
 	}
 	for kid, b64 := range keys {
-		dec, err := decodeSecret(b64)
+		dec, err := DecodeSecret(b64)
 		if err != nil {
 			return nil, fmt.Errorf("signing key %q: %w", kid, err)
 		}
@@ -98,24 +115,48 @@ func NewKeyring(alg string, keys map[string]string, current, iss string, skew in
 
 // ---- Operations ----
 
-// Sign mints a clearance token with bounded TTL and the configured issuer.
-// If ttl > MaxTTL, it is clamped to MaxTTL.
+// Sign mints an enforce-mode clearance token with a unique jti and bounded TTL.
 func (k *Keyring) Sign(tier string, ttl time.Duration) (string, error) {
+	return k.SignWithOptions(tier, ttl, SignOptions{Mode: "enforce"})
+}
+
+// SignWithOptions mints a clearance token with bounded TTL, unique or preserved
+// session ID (jti), enforcement mode, policy epoch, and optional audience.
+func (k *Keyring) SignWithOptions(tier string, ttl time.Duration, opts SignOptions) (string, error) {
 	if ttl <= 0 {
 		ttl = time.Hour // safe default
 	}
 	if ttl > k.MaxTTL {
 		ttl = k.MaxTTL // clamp instead of error to avoid caller surprises
 	}
+	sessionID := opts.SessionID
+	if sessionID == "" {
+		rawID := make([]byte, 16)
+		if _, err := rand.Read(rawID); err != nil {
+			return "", fmt.Errorf("generate session jti: %w", err)
+		}
+		sessionID = base64.RawURLEncoding.EncodeToString(rawID)
+	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = "enforce"
+	}
 	now := time.Now()
+	rc := jwt.RegisteredClaims{
+		ID:        sessionID,
+		Issuer:    k.Issuer,
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+		// NotBefore intentionally unset for smoother rollout; Verify() will honor it if present.
+	}
+	if opts.Audience != "" {
+		rc.Audience = jwt.ClaimStrings{opts.Audience}
+	}
 	claims := ClearanceClaims{
-		Tier: tier,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    k.Issuer,
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
-			// NotBefore intentionally unset for smoother rollout; Verify() will honor it if present.
-		},
+		Tier:             tier,
+		Mode:             mode,
+		PolicyEpoch:      opts.PolicyEpoch,
+		RegisteredClaims: rc,
 	}
 	t := jwt.NewWithClaims(jwt.GetSigningMethod(k.Alg), claims)
 	t.Header["kid"] = k.CurrentKID
@@ -133,20 +174,17 @@ func (k *Keyring) Verify(tok string, minLeft time.Duration) (*ClearanceClaims, b
 	if tok == "" {
 		return nil, false, ErrEmptyToken
 	}
-	// SECURITY: Explicitly reject "none" algorithm and enforce strict validation
-	parser := jwt.NewParser(
-		jwt.WithValidMethods([]string{k.Alg}),
-		jwt.WithStrictDecoding(), // Reject malformed tokens
-	)
-
 	// Additional safety check: ensure algorithm is not "none"
 	if k.Alg == "none" || k.Alg == "" {
 		return nil, false, errors.New("algorithm 'none' is not allowed for security reasons")
 	}
+	if k.parser == nil {
+		return nil, false, errors.New("keyring parser not initialized")
+	}
 	var claims ClearanceClaims
 
-	// Signature & alg enforcement via parser; select key by kid.
-	token, err := parser.ParseWithClaims(tok, &claims, func(t *jwt.Token) (interface{}, error) {
+	// Signature & alg enforcement via pre-constructed immutable parser; select key by kid.
+	token, err := k.parser.ParseWithClaims(tok, &claims, func(t *jwt.Token) (interface{}, error) {
 		kidVal, ok := t.Header["kid"]
 		if !ok {
 			return nil, ErrMissingKID
