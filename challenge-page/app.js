@@ -201,13 +201,20 @@ async function countdown(seconds) {
   }
 }
 
+function returnURLParam() {
+  // NGINX forwards raw $request_uri unescaped into ?u=/path?a=1&b=2, whereas
+  // integrated mode URL-encodes it as ?u=%2Fpath%3Fa%3D1%26b%3D2.
+  const raw = /[?&]u=(\/[^#]*)/.exec(window.location.href);
+  return raw ? raw[1] : (qs("u") ?? qs("return_url"));
+}
+
 export async function start() {
   if (!window.crypto || !window.crypto.subtle) {
     setMsgNodes("Your browser is missing required crypto APIs. Please update or ", makeLink("try again", "/"), ".");
     return;
   }
 
-  const initialReturnUrl = safeReturnURL((qs("u") ?? qs("return_url")) || "/");
+  const initialReturnUrl = safeReturnURL(returnURLParam() || "/");
   setFallbackHref(initialReturnUrl);
 
   try {

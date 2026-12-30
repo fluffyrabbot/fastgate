@@ -465,7 +465,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		CanonicalPath: canonicalPath,
 		RawURI:        rawURI,
 		ClientIP:      r.Header.Get("X-Client-IP"),
-		WSUpgrade:     strings.EqualFold(r.Header.Get("X-WS-Upgrade"), "websocket"),
+		WSUpgrade: slices.ContainsFunc(strings.Split(r.Header.Get("X-WS-Upgrade"), ","), func(s string) bool {
+			return strings.EqualFold(strings.TrimSpace(s), "websocket")
+		}),
 		UserAgent:     r.Header.Get("User-Agent"),
 		HasLang:       r.Header.Get("Accept-Language") != "",
 		RawToken:      rawTok,

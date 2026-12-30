@@ -298,7 +298,12 @@ finally:
             assert request(edge, '/assets-admin')[0] == 302
             assert request(edge, '/_next/image')[0] == 302
             assert request(edge, '/static/x', method='POST')[0] == 302
+            assert request(edge, '/protected/..%2fstatic/x')[0] == 403
             assert request(edge, '/protected')[0] == 302
+            assert request(edge, '/protected/a%20b?next=/x&y=1')[0] == 302
+            assert request(edge, '/a//b')[0] == 200
+            assert request(edge, '/x%0d%0aX-Original-URI:%20/x')[0] == 403
+            assert 'Clearance=' in request(edge, '/')[1].get('Set-Cookie', '')
             page_path = '/__uam?u=/protected'
             response = request(edge, page_path)
             if response[0] in (301, 302, 307, 308):
@@ -320,6 +325,10 @@ finally:
             upstream_cookie = origin_payload['headers'].get('Cookie', '')
             assert 'Clearance=' not in upstream_cookie, 'Clearance cookie leaked to origin: ' + upstream_cookie
             assert 'session=app123' in upstream_cookie, 'Application cookie lost upstream: ' + upstream_cookie
+            status, _, body = request(edge, '/protected', headers={
+                'Cookie': cookie + '; Clearance=b; Clearance=c; session=app123'})
+            assert status == 200
+            assert 'Clearance' not in json.loads(body)['headers'].get('Cookie', '')
             assert request(edge, '/v1/challenge/nonce', {'return_url': '/protected'})[0] == 200
             print('PASS: NGINX-owned index/scripts, missing asset, auth_request redirect/clearance/origin, same-origin nonce API.', flush=True)
 

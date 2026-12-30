@@ -514,6 +514,21 @@ func TestAuthorize_CanonicalPathInvalidTokenPartitionAndDefensiveClamp(t *testin
 	if resWS2.Decision != DecisionChallenge || resWS2.WSLease != nil || !slices.Contains(resWS2.Reasons, "ws_concurrency_token") {
 		t.Fatalf("expected 2nd same-token low-intel WS upgrade denied by per_token, got %+v", resWS2)
 	}
+
+	// S4: Comma-separated Upgrade header tokens (e.g. "websocket, x") must still trigger ws_upgrade scoring.
+	reqWS := httptest.NewRequest("GET", "/v1/authz", nil)
+	reqWS.Header.Set("X-Original-Method", "GET")
+	reqWS.Header.Set("X-Original-URI", "/admin/x")
+	reqWS.Header.Set("X-Client-IP", "198.51.100.89")
+	reqWS.Header.Set("X-WS-Upgrade", "websocket, x")
+	reqWS.Header.Set("User-Agent", "Mozilla/5.0")
+	reqWS.Header.Set("Accept-Language", "en-US")
+	recWS := httptest.NewRecorder()
+	h.ServeHTTP(recWS, reqWS)
+	if !strings.Contains(recWS.Header().Get("X-FastGate-Reason"), "ws_upgrade") {
+		t.Fatalf("expected ws_upgrade reason for comma-separated Upgrade header, got status=%d reason=%q",
+			recWS.Code, recWS.Header().Get("X-FastGate-Reason"))
+	}
 	// Verify IP slot count remained 1 (not decremented to 0 by double-release).
 	ok, cur := hWS.WSConcIP.Acquire("ip:"+lowIntelIP, 5)
 	if !ok || cur != 2 {

@@ -328,3 +328,32 @@ test("H05: supported browser checks platform authenticator once and dynamically 
   assert.equal(dom.platformChecks, 1);
   assert.deepEqual(dom.redirects, ["/wa"]);
 });
+
+test("NGINX unescaped ?u= preserves query parameters after &", async () => {
+  let seenReturnURL = "";
+  const dom = installDOM("https://example.test/__uam/?u=/search?a=1&b=2", {
+    webauthnSupported: false,
+    fetchImpl: async (url, init) => {
+      if (url === "/v1/challenge/nonce") {
+        const body = JSON.parse(init.body);
+        seenReturnURL = body.return_url;
+        return makeResponse({
+          headers: { "Content-Type": "application/json" },
+          body: {
+            challenge_id: "cid-q",
+            nonce: Buffer.alloc(16, 3).toString("base64url"),
+            difficulty_bits: 1,
+            return_url: body.return_url
+          }
+        });
+      }
+      return makeResponse({
+        headers: { "Content-Type": "application/json" },
+        body: { ok: true, redirect_url: seenReturnURL }
+      });
+    }
+  });
+  await app.start();
+  assert.equal(seenReturnURL, "/search?a=1&b=2");
+  assert.deepEqual(dom.redirects, ["/search?a=1&b=2"]);
+});
