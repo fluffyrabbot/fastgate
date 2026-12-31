@@ -22,9 +22,9 @@ type ServerCfg struct {
 	TLSCertFile       string       `yaml:"tls_cert_file"`
 	TLSKeyFile        string       `yaml:"tls_key_file"`
 	ReadTimeoutMs     int          `yaml:"read_timeout_ms"`
-	WriteTimeoutMs    int          `yaml:"write_timeout_ms"`
-	TrustedProxies    []string     `yaml:"trusted_proxies"` // CIDR ranges of trusted proxies (e.g., ["10.0.0.0/8", "172.16.0.0/12"])
-	TrustedProxyCIDRs []*net.IPNet `yaml:"-"`               // Parsed CIDR ranges (populated during Load)
+	WriteTimeoutMs    int          `yaml:"write_timeout_ms"` // Default for local endpoints. The integrated proxy sets its own deadline.
+	TrustedProxies    []string     `yaml:"trusted_proxies"`  // CIDR ranges of trusted proxies (e.g., ["10.0.0.0/8", "172.16.0.0/12"])
+	TrustedProxyCIDRs []*net.IPNet `yaml:"-"`                // Parsed CIDR ranges (populated during Load)
 }
 
 type ModesCfg struct {
@@ -97,12 +97,12 @@ type ThreatIntelServerAuthCfg struct {
 }
 
 type ThreatIntelPeer struct {
-	Name             string `yaml:"name"`
-	URL              string `yaml:"url"`
-	CollectionID     string `yaml:"collection_id"`
-	Username         string `yaml:"username"`
-	Password         string `yaml:"password"`
-	PollIntervalSec  int    `yaml:"poll_interval_sec"`
+	Name            string `yaml:"name"`
+	URL             string `yaml:"url"`
+	CollectionID    string `yaml:"collection_id"`
+	Username        string `yaml:"username"`
+	Password        string `yaml:"password"`
+	PollIntervalSec int    `yaml:"poll_interval_sec"`
 }
 
 type ThreatIntelCfg struct {
@@ -126,17 +126,17 @@ type ProxyRoute struct {
 }
 
 type ProxyCfg struct {
-	Enabled              bool         `yaml:"enabled"`
-	Mode                 string       `yaml:"mode"`
-	Origin               string       `yaml:"origin"`
-	Routes               []ProxyRoute `yaml:"routes"`
-	ChallengePath        string       `yaml:"challenge_path"`
-	TimeoutMs            int          `yaml:"timeout_ms"`
-	IdleTimeoutMs        int          `yaml:"idle_timeout_ms"`
-	MaxIdleConns         int          `yaml:"max_idle_conns"`
-	MaxIdleConnsPerHost  int          `yaml:"max_idle_conns_per_host"`
-	MaxConnsPerHost      int          `yaml:"max_conns_per_host"`
-	MaxBodySizeMB        int          `yaml:"max_body_size_mb"`
+	Enabled             bool         `yaml:"enabled"`
+	Mode                string       `yaml:"mode"`
+	Origin              string       `yaml:"origin"`
+	Routes              []ProxyRoute `yaml:"routes"`
+	ChallengePath       string       `yaml:"challenge_path"`
+	TimeoutMs           int          `yaml:"timeout_ms"` // Includes uploads and WebSocket handshakes. Upgraded tunnels have no request deadline.
+	IdleTimeoutMs       int          `yaml:"idle_timeout_ms"`
+	MaxIdleConns        int          `yaml:"max_idle_conns"`
+	MaxIdleConnsPerHost int          `yaml:"max_idle_conns_per_host"`
+	MaxConnsPerHost     int          `yaml:"max_conns_per_host"`
+	MaxBodySizeMB       int          `yaml:"max_body_size_mb"`
 
 	// Circuit breaker configuration
 	CircuitBreaker struct {
@@ -155,18 +155,18 @@ type ClusterCfg struct {
 }
 
 type Config struct {
-	Version     string           `yaml:"version"`
-	Server      ServerCfg        `yaml:"server"`
-	Cluster     ClusterCfg       `yaml:"cluster"` // New!
-	Modes       ModesCfg         `yaml:"modes"`
-	Cookie      CookieCfg        `yaml:"cookie"`
-	Token       TokenCfg         `yaml:"token"`
-	Policy      PolicyCfg        `yaml:"policy"`
-	Challenge   ChallengeCfg     `yaml:"challenge"`
-	Logging     LoggingCfg       `yaml:"logging"`
-	WebAuthn    WebAuthnCfg      `yaml:"webauthn"`
-	ThreatIntel ThreatIntelCfg   `yaml:"threat_intel"`
-	Proxy       ProxyCfg         `yaml:"proxy"`
+	Version     string         `yaml:"version"`
+	Server      ServerCfg      `yaml:"server"`
+	Cluster     ClusterCfg     `yaml:"cluster"` // New!
+	Modes       ModesCfg       `yaml:"modes"`
+	Cookie      CookieCfg      `yaml:"cookie"`
+	Token       TokenCfg       `yaml:"token"`
+	Policy      PolicyCfg      `yaml:"policy"`
+	Challenge   ChallengeCfg   `yaml:"challenge"`
+	Logging     LoggingCfg     `yaml:"logging"`
+	WebAuthn    WebAuthnCfg    `yaml:"webauthn"`
+	ThreatIntel ThreatIntelCfg `yaml:"threat_intel"`
+	Proxy       ProxyCfg       `yaml:"proxy"`
 }
 
 func Load(path string) (*Config, error) {
@@ -403,6 +403,11 @@ func (c *Config) CookieMaxAge() time.Duration {
 	return time.Duration(c.Cookie.MaxAgeSec) * time.Second
 }
 
+// RequestTimeout bounds an HTTP exchange or the handshake of a WebSocket.
+func (p ProxyCfg) RequestTimeout() time.Duration {
+	return time.Duration(p.TimeoutMs) * time.Millisecond
+}
+
 // EffectivePolicyEpoch returns the policy epoch bound into clearance tokens.
 // During UnderAttack mode, a distinct ":uam" suffix invalidates pre-attack
 // clearances while allowing newly solved UAM clearances to succeed.
@@ -467,12 +472,14 @@ func (c *Config) Validate() error {
 		fmt.Println("⚠️  This is UNSAFE for production. Only use for development/testing.")
 	}
 
-	// Server timeout validation
+	// Validate write and proxy budgets independently. The proxy sets its own
+	// write deadline with room to send a timeout response after the budget.
+	const maxRequestTimeoutMs = 300_000
 	if c.Server.ReadTimeoutMs <= 0 || c.Server.ReadTimeoutMs > 60000 {
 		return fmt.Errorf("server.read_timeout_ms must be in (0, 60000], got %d", c.Server.ReadTimeoutMs)
 	}
-	if c.Server.WriteTimeoutMs <= 0 || c.Server.WriteTimeoutMs > 300000 {
-		return fmt.Errorf("server.write_timeout_ms must be in (0, 300000], got %d", c.Server.WriteTimeoutMs)
+	if c.Server.WriteTimeoutMs <= 0 || c.Server.WriteTimeoutMs > maxRequestTimeoutMs {
+		return fmt.Errorf("server.write_timeout_ms must be in (0, %d], got %d", maxRequestTimeoutMs, c.Server.WriteTimeoutMs)
 	}
 
 	// TLS validation
@@ -606,8 +613,8 @@ func (c *Config) Validate() error {
 		if c.Proxy.Mode != "integrated" && c.Proxy.Mode != "nginx" {
 			return fmt.Errorf("proxy.mode must be 'integrated' or 'nginx', got %q", c.Proxy.Mode)
 		}
-		if c.Proxy.TimeoutMs <= 0 || c.Proxy.TimeoutMs > 300000 {
-			return errors.New("proxy.timeout_ms must be in (0, 300000]")
+		if c.Proxy.TimeoutMs <= 0 || c.Proxy.TimeoutMs > maxRequestTimeoutMs {
+			return fmt.Errorf("proxy.timeout_ms must be in (0, %d], got %d", maxRequestTimeoutMs, c.Proxy.TimeoutMs)
 		}
 		if c.Proxy.IdleTimeoutMs <= 0 || c.Proxy.IdleTimeoutMs > 600000 {
 			return errors.New("proxy.idle_timeout_ms must be in (0, 600000]")

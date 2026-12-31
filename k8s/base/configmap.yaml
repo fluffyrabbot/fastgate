@@ -12,7 +12,7 @@ data:
     server:
       listen: ":8080"
       read_timeout_ms: 5000
-      write_timeout_ms: 10000
+      write_timeout_ms: 10000  # Local responses, including challenge and auth endpoints.
 
       # TLS configuration (certificates mounted from secret)
       tls_enabled: true
@@ -43,6 +43,8 @@ data:
       origin: "http://backend:8080"  # Your backend service
 
       challenge_path: "/__uam"
+      # Covers HTTP uploads and responses, or the WebSocket handshake only.
+      # Proxy writes get this budget plus 1 second to send a timeout response.
       timeout_ms: 30000
       idle_timeout_ms: 90000
       max_body_size_mb: 100

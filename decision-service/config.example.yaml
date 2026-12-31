@@ -11,7 +11,7 @@ version: v1
 server:
   listen: ":8080"
   read_timeout_ms: 5000
-  write_timeout_ms: 5000
+  write_timeout_ms: 5000  # Local responses, including challenge and auth endpoints.
 
 modes:
   enforce: true        # if false => Observe mode (always ALLOW; still logs & may issue clearance)
@@ -116,7 +116,9 @@ proxy:
   challenge_path: "/__uam"
 
   # Proxy timeouts (in milliseconds)
-  timeout_ms: 30000       # 30 seconds
+  # Covers HTTP uploads and responses, or the WebSocket handshake only.
+  # Proxy writes get this budget plus 1 second to send a timeout response.
+  timeout_ms: 30000
   idle_timeout_ms: 90000  # 90 seconds
 
   # Connection pool settings (tune for heavy-duty deployments)

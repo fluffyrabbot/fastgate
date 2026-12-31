@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fastgate/decision-service/internal/authz"
@@ -30,6 +32,7 @@ const (
 	proxyCacheTTL     = 5 * time.Minute // TTL for cached proxies (DNS change handling)
 	proxyBufferSize   = 32 * 1024       // ReverseProxy copy buffer size
 	cbWarnThrottle    = 10 * time.Second
+	writeGrace        = time.Second // Leave time to send an error after the proxy deadline.
 )
 
 var (
@@ -50,10 +53,61 @@ type forwardedMeta struct {
 }
 
 type proxyOutcome struct {
-	origCtx        context.Context
-	errorHandled   bool
-	recordFailure  bool
-	clientCanceled bool
+	origCtx           context.Context
+	originURL         string
+	handshakeTimer    *time.Timer
+	upgradeBody       io.Closer
+	clientBodyReadErr atomic.Bool // The transport reads the upload on a separate goroutine.
+	errorHandled      bool
+	recordFailure     bool
+	cb                *circuitbreaker.CircuitBreaker
+	cbGen             uint64
+	probeReserved     bool
+	cbFinalized       bool
+}
+
+// The reverse proxy calls ModifyResponse and ErrorHandler synchronously. A
+// successful upgrade finishes the probe before ServeHTTP starts copying frames.
+func (o *proxyOutcome) finalizeBreaker(status int) {
+	if o.cbFinalized {
+		return
+	}
+	o.cbFinalized = true
+	if o.cb == nil {
+		return
+	}
+	if o.probeReserved {
+		defer o.cb.ReleaseGen(o.cbGen)
+	}
+	if o.errorHandled && !o.recordFailure {
+		return
+	}
+	switch {
+	case o.recordFailure || status >= 500:
+		o.cb.RecordFailureGen(o.cbGen)
+		internalhttp.GetLogger(o.origCtx).Debug().
+			Str("origin", o.originURL).
+			Int("status_code", status).
+			Msg("circuit breaker recorded failure")
+	case status == http.StatusSwitchingProtocols || (status >= 200 && status < 400):
+		o.cb.RecordSuccessGen(o.cbGen)
+	}
+}
+
+type clientRequestBody struct {
+	io.ReadCloser
+	outcome *proxyOutcome
+}
+
+func (body *clientRequestBody) Read(p []byte) (int, error) {
+	n, err := body.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		var tooLarge *http.MaxBytesError
+		if !errors.As(err, &tooLarge) {
+			body.outcome.clientBodyReadErr.Store(true)
+		}
+	}
+	return n, err
 }
 
 // BufferPool provides reusable 32 KiB byte slices for httputil.ReverseProxy.
@@ -105,6 +159,9 @@ type Handler struct {
 	bufferPool      BufferPool
 	cbLogMu         sync.Mutex
 	cbLastWarnAt    map[string]time.Time
+
+	webSockets       context.Context
+	cancelWebSockets context.CancelFunc
 }
 
 // NewHandler creates a new integrated proxy handler
@@ -138,6 +195,7 @@ func NewHandler(cfg *config.Config, authzHandler *authz.Handler) (*Handler, erro
 		})
 	}
 
+	webSockets, cancelWebSockets := context.WithCancel(context.Background())
 	h := &Handler{
 		cfg:             cfg,
 		authzHandler:    authzHandler,
@@ -146,6 +204,9 @@ func NewHandler(cfg *config.Config, authzHandler *authz.Handler) (*Handler, erro
 		circuitBreakers: circuitBreakers,
 		routes:          routes,
 		cbLastWarnAt:    make(map[string]time.Time),
+
+		webSockets:       webSockets,
+		cancelWebSockets: cancelWebSockets,
 	}
 
 	return h, nil
@@ -216,7 +277,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case authz.DecisionAllow:
-		h.proxyToOrigin(w, r, origin, meta)
+		h.proxyToOrigin(w, r, origin, meta, isWS)
 		return
 
 	default:
@@ -257,20 +318,29 @@ func (h *Handler) shouldLogCircuitOpen(originURL string, now time.Time) bool {
 }
 
 // proxyToOrigin forwards the request to the upstream origin
-func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originURL string, meta forwardedMeta) {
-	var cb *circuitbreaker.CircuitBreaker
-	var cbGen uint64
+func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originURL string, meta forwardedMeta, isWS bool) {
+	outcome := &proxyOutcome{origCtx: r.Context(), originURL: originURL}
+	deadline := time.Now().Add(h.cfg.Proxy.RequestTimeout())
+	controller := http.NewResponseController(w)
+	// Override the local endpoint timeout only on the proxy path. A successful
+	// HTTP/1 upgrade clears the connection deadlines when net/http hijacks it.
+	_ = controller.SetWriteDeadline(deadline.Add(writeGrace))
+	hasBody := r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody
+	if hasBody {
+		// Also bound net/http's drain of an unread upload on early returns.
+		_ = controller.SetReadDeadline(deadline)
+	}
+
 	if h.cfg.Proxy.CircuitBreaker.Enabled {
-		cb = h.circuitBreakers.GetOrCreate(originURL)
-		var needsRelease bool
+		outcome.cb = h.circuitBreakers.GetOrCreate(originURL)
 		var err error
-		cbGen, needsRelease, err = cb.AllowWithGen()
+		outcome.cbGen, outcome.probeReserved, err = outcome.cb.AllowWithGen()
 		if err != nil {
 			if h.shouldLogCircuitOpen(originURL, time.Now()) {
 				logger := internalhttp.GetLogger(r.Context())
 				logger.Warn().
 					Str("origin", originURL).
-					Str("state", cb.State().String()).
+					Str("state", outcome.cb.State().String()).
 					Err(err).
 					Msg("circuit breaker rejected request")
 			}
@@ -278,8 +348,9 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 			http.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if needsRelease {
-			defer cb.ReleaseGen(cbGen)
+		if outcome.probeReserved {
+			// Release even on early returns or a streaming abort.
+			defer outcome.finalizeBreaker(0)
 		}
 	}
 
@@ -307,7 +378,12 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 	}
 
 	// Limit request body size to prevent memory exhaustion (chunked/streaming bodies too)
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+	if hasBody {
+		r.Body = &clientRequestBody{
+			ReadCloser: http.MaxBytesReader(w, r.Body, maxBodySize),
+			outcome:    outcome,
+		}
+	}
 
 	// Strip internal auth-request headers so forged client headers never reach upstream.
 	r.Header.Del("X-Original-Method")
@@ -325,14 +401,24 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 		r.Header.Del("Content-Length")
 	}
 
-	origCtx := r.Context()
-	outcome := &proxyOutcome{origCtx: origCtx}
-	ctx := context.WithValue(origCtx, forwardedMetaKey, meta)
+	ctx := context.WithValue(outcome.origCtx, forwardedMetaKey, meta)
 	ctx = context.WithValue(ctx, proxyOutcomeKey, outcome)
 
-	timeoutDuration := time.Duration(h.cfg.Proxy.TimeoutMs) * time.Millisecond
-	ctx, cancel := context.WithTimeout(ctx, timeoutDuration)
-	defer cancel()
+	if isWS {
+		// Include queueing, dial and response headers in the handshake budget.
+		// After a valid 101 only the caller or shutdown may cancel the tunnel.
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		stopShutdown := context.AfterFunc(h.webSockets, func() { cancel(http.ErrServerClosed) })
+		defer stopShutdown()
+		outcome.handshakeTimer = time.AfterFunc(time.Until(deadline), func() { cancel(context.DeadlineExceeded) })
+		defer outcome.handshakeTimer.Stop()
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 
 	start := time.Now()
 	var statusCode int
@@ -346,31 +432,30 @@ func (h *Handler) proxyToOrigin(w http.ResponseWriter, r *http.Request, originUR
 
 	metrics.ProxyLatency.WithLabelValues(originURL).Observe(duration.Seconds())
 
-	// Single place for circuit breaker outcome recording.
-	if cb != nil {
-		switch {
-		case outcome.clientCanceled:
-			// Client disconnected before upstream responded: record neither success nor failure.
-		case outcome.errorHandled:
-			if outcome.recordFailure {
-				cb.RecordFailureGen(cbGen)
-				logger := internalhttp.GetLogger(r.Context())
-				logger.Debug().
-					Str("origin", originURL).
-					Int("status_code", statusCode).
-					Msg("circuit breaker recorded failure")
-			}
-		case statusCode >= 200 && statusCode < 400:
-			cb.RecordSuccessGen(cbGen)
-		case statusCode >= 500:
-			cb.RecordFailureGen(cbGen)
-			logger := internalhttp.GetLogger(r.Context())
-			logger.Debug().
-				Str("origin", originURL).
-				Int("status_code", statusCode).
-				Msg("circuit breaker recorded failure")
-		}
+	outcome.finalizeBreaker(statusCode)
+}
+
+// ReverseProxy writes the 101 on the hijacked connection, bypassing WriteHeader.
+// Check the same upgrade contract before crediting the origin for the handshake.
+func validateUpgrade(res *http.Response) error {
+	if res.StatusCode != http.StatusSwitchingProtocols {
+		return nil
 	}
+	protocol := upgradeProtocol(res.Header)
+	if res.Request == nil || protocol == "" || !strings.EqualFold(protocol, upgradeProtocol(res.Request.Header)) {
+		return errors.New("origin returned an unexpected protocol upgrade")
+	}
+	if _, ok := res.Body.(io.ReadWriteCloser); !ok {
+		return errors.New("origin returned a non-writable upgrade connection")
+	}
+	if outcome, _ := res.Request.Context().Value(proxyOutcomeKey).(*proxyOutcome); outcome != nil {
+		if outcome.handshakeTimer != nil && !outcome.handshakeTimer.Stop() {
+			return context.DeadlineExceeded
+		}
+		outcome.upgradeBody = res.Body
+		outcome.finalizeBreaker(res.StatusCode)
+	}
+	return nil
 }
 
 // getOrCreateProxy returns a reverse proxy for the given origin URL
@@ -401,7 +486,7 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 		return nil
 	}
 
-	timeoutDuration := time.Duration(h.cfg.Proxy.TimeoutMs) * time.Millisecond
+	timeoutDuration := h.cfg.Proxy.RequestTimeout()
 	proxy := &httputil.ReverseProxy{
 		BufferPool: &h.bufferPool,
 		Transport: &http.Transport{
@@ -450,16 +535,27 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 			// Strip FastGate clearance cookie before forwarding to upstream origin.
 			stripCookie(pr.Out.Header, h.cfg.Cookie.Name)
 		},
+		ModifyResponse: validateUpgrade,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			logger := internalhttp.GetLogger(r.Context())
 			outcome, _ := r.Context().Value(proxyOutcomeKey).(*proxyOutcome)
+			if outcome != nil {
+				outcome.errorHandled = true
+				if outcome.upgradeBody != nil {
+					// The origin already upgraded. Only the downstream hijack or write failed.
+					logger.Debug().Str("origin", originURL).Err(err).Msg("downstream upgrade failed")
+					if captured, ok := w.(*statusCapturingWriter); ok && !captured.hijacked {
+						// ReverseProxy can return before it takes ownership of the
+						// upgraded body if the writer cannot be hijacked.
+						_ = outcome.upgradeBody.Close()
+						http.Error(w, "bad gateway", http.StatusBadGateway)
+					}
+					return
+				}
+			}
 
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
-				if outcome != nil {
-					outcome.errorHandled = true
-					outcome.recordFailure = false
-				}
 				logger.Warn().
 					Str("origin", originURL).
 					Str("error_type", "max_body").
@@ -470,10 +566,18 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 				return
 			}
 
+			// A read deadline on the client socket can also cancel the server's
+			// request context. Classify the upload before checking cancellation.
+			if outcome != nil && outcome.clientBodyReadErr.Load() {
+				metrics.ProxyErrors.WithLabelValues(originURL, "client_body").Inc()
+				http.Error(w, "request timeout", http.StatusRequestTimeout)
+				return
+			}
+			if errors.Is(context.Cause(r.Context()), http.ErrServerClosed) {
+				http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+				return
+			}
 			if outcome != nil && outcome.origCtx.Err() == context.Canceled {
-				outcome.errorHandled = true
-				outcome.clientCanceled = true
-				outcome.recordFailure = false
 				logger.Debug().
 					Str("origin", originURL).
 					Str("error_type", "client_canceled").
@@ -483,23 +587,12 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 			}
 
 			if outcome != nil {
-				outcome.errorHandled = true
 				outcome.recordFailure = true
 			}
 
-			if errors.Is(err, context.DeadlineExceeded) || (r.Context().Err() == context.DeadlineExceeded && (outcome == nil || outcome.origCtx.Err() == nil)) {
-				logger.Warn().
-					Str("origin", originURL).
-					Str("error_type", "timeout").
-					Err(err).
-					Msg("proxy timeout")
-				metrics.ProxyErrors.WithLabelValues(originURL, "timeout").Inc()
-				http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
-				return
-			}
-
 			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(r.Context()), context.DeadlineExceeded) ||
+				(errors.As(err, &netErr) && netErr.Timeout()) {
 				logger.Warn().
 					Str("origin", originURL).
 					Str("error_type", "timeout").
@@ -590,6 +683,8 @@ func (h *Handler) getOrCreateProxy(originURL string) *httputil.ReverseProxy {
 
 // Shutdown gracefully shuts down the proxy handler
 func (h *Handler) Shutdown(ctx context.Context) error {
+	// http.Server.Shutdown does not close hijacked connections.
+	h.cancelWebSockets()
 	h.proxiesMu.Lock()
 	defer h.proxiesMu.Unlock()
 
@@ -620,6 +715,21 @@ func headerHasToken(values []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func upgradeProtocol(header http.Header) string {
+	if !headerHasToken(header.Values("Connection"), "upgrade") {
+		return ""
+	}
+	// ReverseProxy accepts printable ASCII only. EqualFold alone also matches
+	// some non-ASCII characters to letters in a protocol name.
+	protocol := header.Get("Upgrade")
+	for i := 0; i < len(protocol); i++ {
+		if protocol[i] < ' ' || protocol[i] > '~' {
+			return ""
+		}
+	}
+	return protocol
 }
 
 // isWebSocketUpgrade checks if the request is a valid WebSocket upgrade.
@@ -666,14 +776,24 @@ type statusCapturingWriter struct {
 	http.ResponseWriter
 	statusCode  *int
 	wroteHeader bool
+	hijacked    bool
+}
+
+func (w *statusCapturingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *statusCapturingWriter) WriteHeader(code int) {
-	if !w.wroteHeader {
-		*w.statusCode = code
-		w.wroteHeader = true
-		w.ResponseWriter.WriteHeader(code)
+	if w.wroteHeader {
+		return
 	}
+	if code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	*w.statusCode = code
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *statusCapturingWriter) Write(b []byte) (int, error) {
@@ -686,8 +806,7 @@ func (w *statusCapturingWriter) Write(b []byte) (int, error) {
 
 // Hijack allows upgrades (e.g., WebSocket) to take over the client connection.
 func (w *statusCapturingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, fmt.Errorf("response writer does not support hijacking")
+	conn, buffer, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	w.hijacked = err == nil
+	return conn, buffer, err
 }

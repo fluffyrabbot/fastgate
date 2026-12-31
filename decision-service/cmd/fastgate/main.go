@@ -246,6 +246,7 @@ func main() {
 			Str("challenge_dir", challengePageDir).
 			Msg("  challenge configuration")
 		log.Info().
+			Int("local_write_timeout_ms", cfg.Server.WriteTimeoutMs).
 			Int("proxy_timeout_ms", cfg.Proxy.TimeoutMs).
 			Int("idle_timeout_ms", cfg.Proxy.IdleTimeoutMs).
 			Msg("  timeouts")
@@ -277,13 +278,7 @@ func main() {
 		Str("proxy_mode", cfg.Proxy.Mode).
 		Msg("feature configuration")
 
-	srv := &http.Server{
-		Addr:              cfg.Server.Listen,
-		Handler:           handler,
-		ReadHeaderTimeout: time.Duration(cfg.Server.ReadTimeoutMs) * time.Millisecond,
-		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMs) * time.Millisecond,
-		IdleTimeout:       90 * time.Second,
-	}
+	srv := newHTTPServer(cfg.Server.Listen, handler, cfg.Server)
 
 	serverErrors := make(chan error, 3)
 	var operatorServer *http.Server
@@ -300,13 +295,7 @@ func main() {
 
 	var authzServer *http.Server
 	if !integrated && *authzListen != "" {
-		authzServer = &http.Server{
-			Addr:              *authzListen,
-			Handler:           buildAuthzHandler(cfg, authzHandler),
-			ReadHeaderTimeout: time.Duration(cfg.Server.ReadTimeoutMs) * time.Millisecond,
-			WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMs) * time.Millisecond,
-			IdleTimeout:       90 * time.Second,
-		}
+		authzServer = newHTTPServer(*authzListen, buildAuthzHandler(cfg, authzHandler), cfg.Server)
 		go func() {
 			log.Info().Str("authz_listen", *authzListen).Msg("FastGate internal /v1/authz listener started")
 			serverErrors <- authzServer.ListenAndServe()
@@ -384,6 +373,18 @@ func main() {
 		}
 
 		log.Info().Dur("total_shutdown_time", time.Since(startTime)).Msg("shutdown complete")
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler, cfg config.ServerCfg) *http.Server {
+	// Keep the local write timeout for challenge and auth handlers. The
+	// integrated proxy sets a separate deadline on forwarded requests.
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: time.Duration(cfg.ReadTimeoutMs) * time.Millisecond,
+		WriteTimeout:      time.Duration(cfg.WriteTimeoutMs) * time.Millisecond,
+		IdleTimeout:       90 * time.Second,
 	}
 }
 

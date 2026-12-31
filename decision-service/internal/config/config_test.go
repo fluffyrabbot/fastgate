@@ -58,6 +58,40 @@ func TestSecretEnvFillsProductionTemplate(t *testing.T) {
 	}
 }
 
+func TestValidateIndependentWriteAndProxyTimeouts(t *testing.T) {
+	clearSecretEnv(t)
+	t.Setenv(TokenSecretEnv, freshSecret)
+	t.Setenv(ClusterSecretEnv, otherFreshSecret)
+	cfg, err := Load(productionTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		writeMs, proxyMs int
+		invalidField     string
+	}{
+		{1, 300_000, ""},
+		{300_000, 1, ""},
+		{0, 100, "server.write_timeout_ms"},
+		{300_001, 100, "server.write_timeout_ms"},
+		{100, 0, "proxy.timeout_ms"},
+		{100, 300_001, "proxy.timeout_ms"},
+	} {
+		cfg.Server.WriteTimeoutMs = tc.writeMs
+		cfg.Proxy.TimeoutMs = tc.proxyMs
+		err := cfg.Validate()
+		if tc.invalidField == "" {
+			if err != nil {
+				t.Errorf("write=%d proxy=%d: %v", tc.writeMs, tc.proxyMs, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.invalidField) {
+			t.Errorf("write=%d proxy=%d: Validate() = %v, want invalid field %q", tc.writeMs, tc.proxyMs, err, tc.invalidField)
+		}
+	}
+}
+
 func TestValidateRejectsEmptyTokenKey(t *testing.T) {
 	clearSecretEnv(t)
 	t.Setenv(ClusterSecretEnv, freshSecret)
