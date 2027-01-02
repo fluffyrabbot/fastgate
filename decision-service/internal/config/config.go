@@ -421,6 +421,13 @@ func (c *Config) EffectivePolicyEpoch() string {
 	return c.Policy.PolicyEpoch
 }
 
+// MatchRouteHost reports whether reqHost matches a configured route host.
+// An empty routeHost matches any host; otherwise comparison is case-insensitive
+// per RFC 9110 §7.2.
+func MatchRouteHost(routeHost, reqHost string) bool {
+	return routeHost == "" || strings.EqualFold(reqHost, routeHost)
+}
+
 // RouteAudience resolves the configured audience for a multi-origin proxy route
 // matching host and canonicalPath using the same conjunction semantics as proxy.
 func (c *Config) RouteAudience(host, canonicalPath string) string {
@@ -428,7 +435,7 @@ func (c *Config) RouteAudience(host, canonicalPath string) string {
 		return ""
 	}
 	for _, route := range c.Proxy.Routes {
-		if route.Host != "" && host != route.Host {
+		if !MatchRouteHost(route.Host, host) {
 			continue
 		}
 		if route.PathRe != nil && !route.PathRe.MatchString(canonicalPath) {

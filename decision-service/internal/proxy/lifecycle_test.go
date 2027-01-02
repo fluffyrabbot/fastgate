@@ -402,3 +402,358 @@ func TestProxyUpgradeErrorAccounting(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyRejectsConnectAndInvalidUpgradeWithoutTrippingBreaker(t *testing.T) {
+	var upstreamHits atomic.Int32
+	cfg := mockConfigWithCB()
+	cfg.Modes.Enforce = false
+	cfg.Proxy.CircuitBreaker.FailureThreshold = 1
+	cfg.Proxy.CircuitBreaker.MinimumRequestThreshold = 1
+	h, cb := lifecycleHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	cases := []struct {
+		name       string
+		method     string
+		headers    http.Header
+		wantStatus int
+	}{
+		{
+			name:       "CONNECT rejected before proxy",
+			method:     http.MethodConnect,
+			headers:    http.Header{},
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "non-printable Upgrade rejected",
+			method:     http.MethodGet,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"\x7f"}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "Unicode NBSP around Upgrade rejected",
+			method:     http.MethodGet,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"\u00a0websocket\u00a0"}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "non-websocket Upgrade rejected",
+			method:     http.MethodGet,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"h2c"}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "multi-token Upgrade rejected",
+			method:     http.MethodGet,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"foo, websocket"}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "duplicate Upgrade headers rejected",
+			method:     http.MethodGet,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"foo", "websocket"}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "POST websocket upgrade rejected",
+			method:     http.MethodPost,
+			headers:    http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}},
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/ws", nil)
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantStatus)
+			}
+		})
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream hit %d times, want 0", upstreamHits.Load())
+	}
+	if stats := cb.Stats(); stats.State != circuitbreaker.StateClosed || stats.Failures != 0 || stats.Requests != 0 {
+		t.Fatalf("invalid client requests mutated breaker state: %+v", stats)
+	}
+}
+
+func TestProxyRejectsSmugglingAndOversizedBeforeBreakerAdmission(t *testing.T) {
+	var upstreamHits atomic.Int32
+	cfg := mockConfigWithCB()
+	cfg.Modes.Enforce = false
+	cfg.Proxy.MaxBodySizeMB = 1
+	cfg.Proxy.CircuitBreaker.FailureThreshold = 1
+	cfg.Proxy.CircuitBreaker.MinimumRequestThreshold = 1
+	h, cb := lifecycleHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	cases := []struct {
+		name       string
+		buildReq   func() *http.Request
+		wantStatus int
+	}{
+		{
+			name: "CL and TE header",
+			buildReq: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api", strings.NewReader("hello"))
+				r.Header.Set("Content-Length", "5")
+				r.Header.Set("Transfer-Encoding", "chunked")
+				return r
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "CL and parsed TransferEncoding",
+			buildReq: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api", strings.NewReader("hello"))
+				r.TransferEncoding = []string{"chunked"}
+				r.ContentLength = 5
+				return r
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "conflicting Content-Length headers",
+			buildReq: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api", strings.NewReader("hello"))
+				r.Header.Add("Content-Length", "5")
+				r.Header.Add("Content-Length", "10")
+				return r
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "signed Content-Length rejected",
+			buildReq: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api", strings.NewReader("hello"))
+				r.Header.Set("Content-Length", "+5")
+				return r
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "oversized Content-Length rejected pre-breaker",
+			buildReq: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api", nil)
+				r.ContentLength = 2 * 1024 * 1024
+				r.Header.Set("Content-Length", "2097152")
+				return r
+			},
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, tc.buildReq())
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantStatus)
+			}
+		})
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream hit %d times, want 0", upstreamHits.Load())
+	}
+	if stats := cb.Stats(); stats.State != circuitbreaker.StateClosed || stats.Failures != 0 || stats.Requests != 0 {
+		t.Fatalf("framing rejections polluted breaker: %+v", stats)
+	}
+}
+
+func TestProxyStreamingOriginMidBodyFailureTripsBreaker(t *testing.T) {
+	for _, state := range []circuitbreaker.State{circuitbreaker.StateClosed, circuitbreaker.StateHalfOpen} {
+		t.Run(state.String(), func(t *testing.T) {
+			cfg := mockConfigWithCB()
+			cfg.Modes.Enforce = false
+			cfg.Proxy.TimeoutMs = 150
+			cfg.Proxy.CircuitBreaker.FailureThreshold = 1
+			cfg.Proxy.CircuitBreaker.MinimumRequestThreshold = 1
+			cfg.Proxy.CircuitBreaker.SuccessThreshold = 1
+			h, cb := lifecycleHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "partial")
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				// Stall mid-body past the proxy timeout so ReverseProxy aborts with ErrAbortHandler.
+				<-r.Context().Done()
+			})
+			if state == circuitbreaker.StateHalfOpen {
+				gen, _, err := cb.AllowWithGen()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cb.RecordFailureGen(gen)
+				waitForProbe(t, cb)
+			}
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			resp, err := srv.Client().Get(srv.URL + "/stream")
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if cb.State() == circuitbreaker.StateOpen {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := cb.State(); got != circuitbreaker.StateOpen {
+				t.Fatalf("expected breaker to open on mid-body origin timeout, got %+v", cb.Stats())
+			}
+		})
+	}
+}
+
+func TestProxySlowClientBackpressureDoesNotTripBreaker(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		chunkSize   int
+		chunks      int
+	}{
+		{"large chunks", "application/octet-stream", 64 * 1024, 128},
+		{"small SSE chunks", "text/event-stream", 512, 16 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := mockConfigWithCB()
+			cfg.Modes.Enforce = false
+			cfg.Proxy.TimeoutMs = 150
+			cfg.Proxy.CircuitBreaker.FailureThreshold = 1
+			cfg.Proxy.CircuitBreaker.MinimumRequestThreshold = 1
+			cfg.Proxy.CircuitBreaker.SuccessThreshold = 1
+
+			chunk := []byte(strings.Repeat("a", tc.chunkSize))
+			h, cb := lifecycleHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusOK)
+				for range tc.chunks {
+					if _, err := w.Write(chunk); err != nil {
+						return
+					}
+					if flusher, ok := w.(http.Flusher); ok && tc.contentType == "text/event-stream" {
+						flusher.Flush()
+					}
+				}
+			})
+			returned := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(returned)
+				h.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := io.WriteString(conn, "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			// Intentionally stop reading from conn so kernel TCP backpressure stalls writes/flushes.
+			select {
+			case <-returned:
+			case <-time.After(4 * time.Second):
+				t.Fatal("proxy handler did not finish on stalled slow-reader client")
+			}
+			if stats := cb.Stats(); stats.State != circuitbreaker.StateClosed || stats.Failures != 0 {
+				t.Fatalf("slow client backpressure must not trip origin breaker: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestProxyWebSocketShutdownClosesHalfOpenClientAndRejectsNewUpgrades(t *testing.T) {
+	cfg := mockConfigWithCB()
+	cfg.Modes.Enforce = false
+	cfg.Proxy.TimeoutMs = 2000
+	cfg.Policy.ChallengeThreshold = 1000
+	cfg.Policy.BlockThreshold = 2000
+	cfg.Policy.WSConcurrency.PerIP = 1
+
+	backendClosed := make(chan struct{})
+	h, cb := lifecycleHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		// Immediately close the backend cleanly (EOF) while the client stays silent/half-open.
+		_ = conn.Close()
+		close(backendClosed)
+	})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	conn := dialWebSocket(srv).requireUpgrade(t)
+	select {
+	case <-backendClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not close")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown timed out waiting for half-open WebSocket client: %v", err)
+	}
+	_ = conn.Close()
+
+	// New WebSocket upgrades after shutdown must fail fast with 503 without charging the breaker.
+	before := cb.Stats()
+	dialWebSocket(srv).requireRejection(t, http.StatusServiceUnavailable)
+	after := cb.Stats()
+	if after.Failures != before.Failures || after.Requests != before.Requests {
+		t.Fatalf("post-shutdown WS rejection mutated breaker: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestProxyCaseInsensitiveHostRoutingAndAudience(t *testing.T) {
+	upAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "admin-origin")
+	}))
+	defer upAdmin.Close()
+
+	cfg := mockConfig()
+	cfg.Modes.Enforce = false
+	cfg.Proxy.Origin = ""
+	cfg.Proxy.Routes = []config.ProxyRoute{
+		{Host: "admin.example.com", Path: "^/app", Origin: upAdmin.URL, Audience: "admin-aud"},
+	}
+
+	h, err := NewHandler(cfg, authz.NewHandler(cfg, mockKeyring(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Shutdown(context.Background())
+
+	req := httptest.NewRequest(http.MethodGet, "/app/dashboard", nil)
+	req.Host = "ADMIN.EXAMPLE.COM"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != "admin-origin" {
+		t.Fatalf("case-insensitive host route = %d %q, want 200 admin-origin", w.Code, w.Body.String())
+	}
+	if got := cfg.RouteAudience("ADMIN.EXAMPLE.COM", "/app/dashboard"); got != "admin-aud" {
+		t.Fatalf("RouteAudience = %q, want admin-aud", got)
+	}
+}
